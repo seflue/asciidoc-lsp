@@ -33,6 +33,8 @@ use crate::present::{
 pub(crate) enum NodeKind {
     /// `include::path[]` block macro
     Include { path: String },
+    /// `d2::path[]` block macro of a diagram type
+    DiagramMacro { path: String },
     /// `xref:target#anchor[text]` inline macro
     Xref { target: String },
     /// `<<id,text>>` shorthand cross-reference
@@ -91,6 +93,20 @@ pub(crate) fn find_node_at_position(content: &str, pos: Position) -> Option<Node
 
     if let Some(info) = classify_block_node(block_tree.root_node(), point, content.as_bytes()) {
         return Some(info);
+    }
+
+    // A diagram macro line, where the grammar knows its name or not (`d2`).
+    let line = point.row + 1;
+    let diagram_target =
+        asciidoc_core::extractors::extract_diagrams(block_tree.root_node(), content.as_bytes())
+            .into_iter()
+            .find(|diagram| diagram.line == line)
+            .and_then(|diagram| diagram.target);
+    if let Some(path) = diagram_target {
+        return Some(NodeInfo {
+            kind: NodeKind::DiagramMacro { path },
+            line,
+        });
     }
 
     // Try inline grammar (xrefs, shorthand xrefs, inline images).
@@ -203,6 +219,14 @@ pub fn resolve_goto_definitions(
                 .map(|file| (file, 1))
                 .collect()
         }
+        NodeKind::DiagramMacro { ref path } => {
+            let targets =
+                resolve_diagram_targets(path, doc_path, workspace, node_info.line, Readings::Build);
+            existing_targets(&targets)
+                .into_iter()
+                .map(|file| (file, 1))
+                .collect()
+        }
         NodeKind::Xref { ref target } | NodeKind::ShorthandXref { ref target } => {
             let Some(ws) = workspace else {
                 return Vec::new();
@@ -215,11 +239,44 @@ pub fn resolve_goto_definitions(
                     .map(|resolved| (resolved.file, resolved.line)),
             )
         }
-        // On a definition, anchor or heading goto-definition is a no-op.
-        NodeKind::AttributeDef { .. } | NodeKind::Anchor { .. } | NodeKind::Heading { .. } => {
-            Vec::new()
+        NodeKind::AttributeDef { ref name, unset } => {
+            let Some(ws) = workspace else {
+                return Vec::new();
+            };
+            if unset || !program_value_at(content, pos, name) {
+                return Vec::new();
+            }
+            unique_in_order(
+                asciidoc_core::diagram_tools::program_paths_at(ws, doc_path, node_info.line, name)
+                    .into_iter()
+                    .filter_map(|path| path.canonicalize().ok())
+                    .map(|canonical| (canonical, 1)),
+            )
         }
+        // On an anchor or heading goto-definition is a no-op.
+        NodeKind::Anchor { .. } | NodeKind::Heading { .. } => Vec::new(),
     }
+}
+
+/// Whether the cursor stands in the value of the entry `:name: value` and
+/// `name` is the attribute of a diagram program.
+fn program_value_at(content: &str, pos: Position, name: &str) -> bool {
+    if !asciidoc_core::diagram_types::is_program_attribute(name) {
+        return false;
+    }
+    let (line_1, byte_col) = positions::from_lsp_position(pos, content);
+    let Some(line) = content.lines().nth(line_1.saturating_sub(1)) else {
+        return false;
+    };
+    let Some(after_name) = line
+        .strip_prefix(':')
+        .and_then(|rest| rest.split_once(':'))
+        .map(|(_, after)| after)
+    else {
+        return false;
+    };
+    let value_start = line.len() - after_name.trim_start().len();
+    byte_col >= value_start
 }
 
 /// Resolve a find-references request to a list of reference locations.
@@ -288,8 +345,9 @@ pub fn resolve_references(
                 overrides,
             )
         }
-        NodeKind::Image { .. } => {
-            // Images have no references semantics — find-references is a no-op
+        NodeKind::Image { .. } | NodeKind::DiagramMacro { .. } => {
+            // Images and diagram files have no references semantics —
+            // find-references is a no-op
             return None;
         }
         NodeKind::Heading { section, top_level } => {
@@ -481,6 +539,97 @@ pub fn resolve_hover(
 ) -> Option<String> {
     resolve_node_hover(content, pos, doc_path, workspace)
         .or_else(|| revealjs_block_hover(content, pos, doc_path, workspace?))
+        .or_else(|| diagram_style_hover(content, pos, doc_path, workspace))
+}
+
+/// What a hover says about `program`, which renders a diagram of type `ty`.
+fn describe_program(
+    ty: &asciidoc_core::diagram_types::DiagramType,
+    program: &asciidoc_core::diagram_tools::ProgramInUse,
+) -> String {
+    use asciidoc_core::diagram_tools::ProgramInUse;
+
+    let place = |source: &Option<asciidoc_core::attributes::AttributeSource>| {
+        source.as_ref().map_or_else(String::new, |source| {
+            format!(" in {}:{}", file_display_name(&source.file), source.line)
+        })
+    };
+    match program {
+        ProgramInUse::Server { url } => format!("Rendered by the server at `{url}`."),
+        ProgramInUse::Attribute {
+            attribute,
+            value,
+            source,
+        } => format!("Runs `{value}`, set by `:{attribute}:`{}.", place(source)),
+        ProgramInUse::Unusable {
+            attribute,
+            path,
+            source,
+            instead,
+        } => format!(
+            "`{}`, set by `:{attribute}:`{}, cannot run (missing or not executable). {}",
+            path.display(),
+            place(source),
+            describe_program(ty, instead)
+        ),
+        ProgramInUse::Path { programs } => {
+            let programs: Vec<String> = programs.iter().map(|p| format!("`{p}`")).collect();
+            let attribute = ty.attributes.first().copied().unwrap_or(ty.name);
+            format!(
+                "Runs {} from the PATH; `:{attribute}:` names another program.",
+                programs.join(" or ")
+            )
+        }
+        ProgramInUse::Java => "Runs on Java, found through JAVA_HOME or the PATH.".to_string(),
+        ProgramInUse::Ruby => "Rendered in Ruby, no program needed.".to_string(),
+    }
+}
+
+/// Hover on the style of a diagram block (`[d2,login]`): the type and what
+/// renders it in each top-level document that reads the line. The attribute
+/// line is read by its own syntax; the tree decides that it opens a diagram.
+fn diagram_style_hover(
+    content: &str,
+    pos: Position,
+    doc_path: &Path,
+    workspace: Option<&Workspace>,
+) -> Option<String> {
+    use asciidoc_core::diagram_tools::{program_in_use, ProgramInUse};
+
+    let (line_1, cursor) = positions::from_lsp_position(pos, content);
+    let line = content.lines().nth(line_1.checked_sub(1)?)?;
+    let attrs = line.strip_prefix('[')?;
+    let style_len = attrs
+        .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_')))
+        .unwrap_or(attrs.len());
+    let style = &attrs[..style_len];
+    if style.is_empty() || !(1..=1 + style_len).contains(&cursor) {
+        return None;
+    }
+    let ty = asciidoc_core::diagram_types::find_block(style)?;
+    let mut parser = asciidoc_core::parser::init_block_parser().ok()?;
+    let tree = asciidoc_core::parser::parse(&mut parser, content).ok()?;
+    asciidoc_core::extractors::extract_diagrams(tree.root_node(), content.as_bytes())
+        .iter()
+        .any(|diagram| diagram.line == line_1 && diagram.target.is_none() && diagram.name == style)
+        .then_some(())?;
+
+    let header = format!("{} diagram", ty.name);
+    let Some(ws) = workspace else {
+        let program = ProgramInUse::default_of(ty);
+        return Some(format!("{header}\n\n{}", describe_program(ty, &program)));
+    };
+    let texts: Vec<(String, String)> = ws
+        .scopes_at(doc_path, line_1)
+        .iter()
+        .map(|scope| {
+            (
+                scope_label(scope),
+                describe_program(ty, &program_in_use(scope, ty)),
+            )
+        })
+        .collect();
+    Some(format!("{header}\n\n{}", per_document_hover(texts)))
 }
 
 /// Hover on a role (`.notes`), an option (`%step`) or the name of a slide
@@ -729,7 +878,7 @@ fn resolve_node_hover(
             .collect();
             (!texts.is_empty()).then(|| per_document_hover(texts))
         }
-        NodeKind::Heading { .. } => None,
+        NodeKind::Heading { .. } | NodeKind::DiagramMacro { .. } => None,
     }
 }
 
@@ -909,6 +1058,32 @@ fn resolve_include_targets(
         .into_iter()
         .filter_map(|resolved| {
             let result = resolved.result.into_include()?;
+            Some((reading_label(&resolved.reading), result))
+        })
+        .collect()
+}
+
+/// Where a diagram macro on `line` points, per reading, as
+/// [`resolve_include_targets`] does for an include, but from the folder of
+/// each top-level document, since asciidoctor-diagram resolves the target
+/// there and not beside the file. Without a workspace the file stands alone:
+/// the target is read beside it.
+fn resolve_diagram_targets(
+    diagram_path: &str,
+    doc_path: &Path,
+    workspace: Option<&Workspace>,
+    line: usize,
+    readings: Readings,
+) -> Vec<(String, IncludeResult)> {
+    let Some(ws) = workspace else {
+        let result = resolve_include_in_folder(diagram_path, document_dir(doc_path, None));
+        return vec![(file_display_name(doc_path), result)];
+    };
+    CatalogCache::new(ws)
+        .resolve_target(doc_path, line, &Target::Diagram(diagram_path), readings)
+        .into_iter()
+        .filter_map(|resolved| {
+            let result = resolved.result.into_diagram()?;
             Some((reading_label(&resolved.reading), result))
         })
         .collect()
@@ -1203,7 +1378,9 @@ fn explain_request(raw_path: &Path, lookup_path: &Path, workspace: Option<&Works
 
 fn explain_node(info: &NodeInfo) -> Value {
     let fields = match &info.kind {
-        NodeKind::Include { path } | NodeKind::Image { path, .. } => json!({ "path": path }),
+        NodeKind::Include { path }
+        | NodeKind::Image { path, .. }
+        | NodeKind::DiagramMacro { path } => json!({ "path": path }),
         NodeKind::Xref { target } | NodeKind::ShorthandXref { target } => {
             json!({ "target": target })
         }
@@ -1231,6 +1408,7 @@ fn node_kind_name(kind: &NodeKind) -> &'static str {
         NodeKind::AttributeDef { .. } => "attribute_def",
         NodeKind::Anchor { .. } => "anchor",
         NodeKind::Image { .. } => "image",
+        NodeKind::DiagramMacro { .. } => "diagram_macro",
         NodeKind::Heading { .. } => "heading",
     }
 }
@@ -1306,7 +1484,7 @@ fn explain_resolution(info: &NodeInfo, doc_path: &Path, workspace: Option<&Works
                     .collect();
             json!({ "scopes": scopes })
         }
-        NodeKind::Heading { .. } => Value::Null,
+        NodeKind::DiagramMacro { .. } | NodeKind::Heading { .. } => Value::Null,
     }
 }
 
@@ -1794,7 +1972,10 @@ pub fn prepare_rename(
                 end_col: end,
             })
         }
-        NodeKind::Include { .. } | NodeKind::Image { .. } | NodeKind::Heading { .. } => None,
+        NodeKind::Include { .. }
+        | NodeKind::Image { .. }
+        | NodeKind::DiagramMacro { .. }
+        | NodeKind::Heading { .. } => None,
     }
 }
 
@@ -1861,7 +2042,10 @@ pub fn rename_conflict(
             (new_name != name && !defined.is_empty())
                 .then(|| format!("attribute `{new_name}` is already defined"))
         }
-        NodeKind::Include { .. } | NodeKind::Image { .. } | NodeKind::Heading { .. } => None,
+        NodeKind::Include { .. }
+        | NodeKind::Image { .. }
+        | NodeKind::DiagramMacro { .. }
+        | NodeKind::Heading { .. } => None,
     }
 }
 
@@ -1934,7 +2118,10 @@ pub fn resolve_rename(
             );
             resolve_rename_anchor(anchor_id, &definitions, &catalogs, overrides)
         }
-        NodeKind::Include { .. } | NodeKind::Image { .. } | NodeKind::Heading { .. } => None,
+        NodeKind::Include { .. }
+        | NodeKind::Image { .. }
+        | NodeKind::DiagramMacro { .. }
+        | NodeKind::Heading { .. } => None,
     }
 }
 
@@ -8094,5 +8281,263 @@ For details see xref:05_building_block_view.adoc#building-blocks[see Building Bl
         assert_eq!(fixed["request"]["raw_path"], path_string(&raw));
         assert_eq!(fixed["request"]["lookup_path"], path_string(&a));
         assert_eq!(fixed["resolution"]["scopes"][0]["value"], "Alice");
+    }
+    // --- Diagram macro targets ---
+
+    /// A book that includes `sections/login.adoc`, which holds `macro_line`;
+    /// the diagram file exists at the book's folder and, as a decoy, next to
+    /// the section.
+    fn diagram_book(macro_line: &str) -> (tempfile::TempDir, Workspace, Vec<PathBuf>) {
+        scanned(&[
+            ("book.adoc", "= Book\n\ninclude::sections/login.adoc[]\n"),
+            ("sections/login.adoc", macro_line),
+            ("diagrams/policy.d2", "a -> b\n"),
+            ("sections/diagrams/policy.d2", "decoy\n"),
+        ])
+    }
+
+    #[test]
+    fn test_goto_def_diagram_macro_resolves_against_the_top_level_document() {
+        let line = "d2::diagrams/policy.d2[]\n";
+        let (_tmp, ws, paths) = diagram_book(line);
+        let pos = Position::new(0, 8);
+        let targets = resolve_goto_definitions(line, pos, &paths[1], Some(&ws));
+        assert_eq!(targets, vec![(paths[2].clone(), 1)]);
+    }
+
+    #[test]
+    fn test_goto_def_diagram_macro_of_a_standalone_file_resolves_beside_it() {
+        let line = "plantuml::policy.puml[]\n";
+        let (_tmp, ws, paths) = scanned(&[("doc.adoc", line), ("policy.puml", "@startuml\n")]);
+        let targets = resolve_goto_definitions(line, Position::new(0, 14), &paths[0], Some(&ws));
+        assert_eq!(targets, vec![(paths[1].clone(), 1)]);
+    }
+
+    #[test]
+    fn test_goto_def_diagram_macro_without_a_workspace_resolves_beside_the_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let doc = tmp.path().join("doc.adoc");
+        let file = tmp.path().join("policy.d2");
+        fs::write(&file, "a -> b\n").unwrap();
+        let line = "d2::policy.d2[]\n";
+        let targets = resolve_goto_definitions(line, Position::new(0, 6), &doc, None);
+        assert_eq!(targets, vec![(file.canonicalize().unwrap(), 1)]);
+    }
+
+    #[test]
+    fn test_goto_def_diagram_macro_with_a_missing_file_goes_nowhere() {
+        let line = "d2::diagrams/missing.d2[]\n";
+        let (_tmp, ws, paths) = diagram_book(line);
+        assert!(
+            resolve_goto_definitions(line, Position::new(0, 8), &paths[1], Some(&ws)).is_empty()
+        );
+    }
+
+    #[test]
+    fn test_goto_def_unknown_block_macro_goes_nowhere() {
+        let line = "d3::diagrams/policy.d2[]\n";
+        let (_tmp, ws, paths) = diagram_book(line);
+        assert!(
+            resolve_goto_definitions(line, Position::new(0, 8), &paths[1], Some(&ws)).is_empty()
+        );
+    }
+
+    #[test]
+    fn test_goto_def_diagram_macro_follows_an_attribute_of_the_top_level_document() {
+        let line = "d2::{dir}/policy.d2[]\n";
+        let (_tmp, ws, paths) = scanned(&[
+            (
+                "book.adoc",
+                "= Book\n:dir: diagrams\n\ninclude::sections/login.adoc[]\n",
+            ),
+            ("sections/login.adoc", line),
+            ("diagrams/policy.d2", "a -> b\n"),
+        ]);
+        let targets = resolve_goto_definitions(line, Position::new(0, 14), &paths[1], Some(&ws));
+        assert_eq!(targets, vec![(paths[2].clone(), 1)]);
+    }
+
+    #[test]
+    fn test_goto_def_include_inside_a_diagram_block_resolves_from_the_including_file() {
+        let section = "[d2,login,svg]\n----\ninclude::../diagrams/login.d2[]\n----\n";
+        let (_tmp, ws, paths) = scanned(&[
+            ("book.adoc", "= Book\n\ninclude::sections/login.adoc[]\n"),
+            ("sections/login.adoc", section),
+            ("diagrams/login.d2", "a -> b\n"),
+        ]);
+        let targets = resolve_goto_definitions(section, Position::new(2, 14), &paths[1], Some(&ws));
+        assert_eq!(targets, vec![(paths[2].clone(), 1)]);
+    }
+    // --- Program attributes ---
+
+    const DECK: &str = "= Deck\n:d2: {docdir}/d2wrap\n\n[d2]\n----\na -> b\n----\n";
+
+    #[test]
+    fn test_goto_def_program_attribute_value_opens_the_wrapper() {
+        let (_tmp, ws, paths) = scanned(&[("deck.adoc", DECK), ("d2wrap", "#!/bin/sh\n")]);
+        let targets = resolve_goto_definitions(DECK, Position::new(1, 16), &paths[0], Some(&ws));
+        assert_eq!(targets, vec![(paths[1].clone(), 1)]);
+    }
+
+    #[test]
+    fn test_goto_def_program_attribute_name_goes_nowhere() {
+        let (_tmp, ws, paths) = scanned(&[("deck.adoc", DECK), ("d2wrap", "#!/bin/sh\n")]);
+        assert!(
+            resolve_goto_definitions(DECK, Position::new(1, 2), &paths[0], Some(&ws)).is_empty()
+        );
+    }
+
+    #[test]
+    fn test_goto_def_program_attribute_with_a_missing_wrapper_goes_nowhere() {
+        let (_tmp, ws, paths) = scanned(&[("deck.adoc", DECK)]);
+        assert!(
+            resolve_goto_definitions(DECK, Position::new(1, 16), &paths[0], Some(&ws)).is_empty()
+        );
+    }
+
+    #[test]
+    fn test_goto_def_other_attribute_values_go_nowhere() {
+        let doc = "= Deck\n:wrapper: {docdir}/d2wrap\n";
+        let (_tmp, ws, paths) = scanned(&[("deck.adoc", doc), ("d2wrap", "#!/bin/sh\n")]);
+        assert!(
+            resolve_goto_definitions(doc, Position::new(1, 16), &paths[0], Some(&ws)).is_empty()
+        );
+    }
+
+    #[test]
+    fn test_goto_def_program_attribute_in_a_shared_section_follows_each_docdir() {
+        let section = ":d2: {docdir}/d2wrap\n";
+        let (_tmp, ws, paths) = scanned(&[
+            ("a/book.adoc", "= A\n\ninclude::../shared.adoc[]\n"),
+            ("b/book.adoc", "= B\n\ninclude::../shared.adoc[]\n"),
+            ("shared.adoc", section),
+            ("a/d2wrap", "#!/bin/sh\n"),
+            ("b/d2wrap", "#!/bin/sh\n"),
+        ]);
+        let targets = resolve_goto_definitions(section, Position::new(0, 14), &paths[2], Some(&ws));
+        assert_eq!(targets, vec![(paths[3].clone(), 1), (paths[4].clone(), 1)]);
+    }
+    // --- Hover on a diagram block's style ---
+
+    #[test]
+    fn test_hover_diagram_style_names_the_type_and_the_program_on_the_path() {
+        let content = "[d2,login,svg]\n----\na -> b\n----\n";
+        let hover =
+            resolve_hover(content, Position::new(0, 2), Path::new("/doc.adoc"), None).unwrap();
+        assert!(hover.contains("d2"), "{hover}");
+        assert!(hover.contains("PATH"), "{hover}");
+    }
+
+    #[test]
+    fn test_hover_diagram_style_names_the_wrapper_an_attribute_sets() {
+        let (_tmp, ws, paths) = scanned(&[("deck.adoc", DECK), ("d2wrap", "#!/bin/sh\n")]);
+        make_executable(&paths[1]);
+        let hover = resolve_hover(DECK, Position::new(3, 2), &paths[0], Some(&ws)).unwrap();
+        let wrapper = paths[1].display().to_string();
+        assert!(hover.contains(&wrapper), "{hover}");
+        assert!(hover.contains("deck.adoc:2"), "{hover}");
+        assert!(!hover.contains("PATH"), "{hover}");
+    }
+
+    #[test]
+    fn test_hover_diagram_style_follows_each_top_level_document() {
+        let section = ":d2: {docdir}/d2wrap\n\n[d2]\n----\na\n----\n";
+        let (_tmp, ws, paths) = scanned(&[
+            ("a/book.adoc", "= A\n\ninclude::../shared.adoc[]\n"),
+            ("b/book.adoc", "= B\n\ninclude::../shared.adoc[]\n"),
+            ("shared.adoc", section),
+        ]);
+        let hover = resolve_hover(section, Position::new(2, 2), &paths[2], Some(&ws)).unwrap();
+        assert!(
+            hover.contains("In a/book.adoc") || hover.contains("In book.adoc"),
+            "{hover}"
+        );
+        let wrapper_a = paths[0]
+            .parent()
+            .unwrap()
+            .join("d2wrap")
+            .display()
+            .to_string();
+        let wrapper_b = paths[1]
+            .parent()
+            .unwrap()
+            .join("d2wrap")
+            .display()
+            .to_string();
+        assert!(
+            hover.contains(&wrapper_a) && hover.contains(&wrapper_b),
+            "{hover}"
+        );
+    }
+
+    #[test]
+    fn test_hover_diagram_style_with_a_server_names_the_server() {
+        let content = "= Deck\n:server-url: https://kroki.io\n\n[d2]\n----\na\n----\n";
+        let (_tmp, ws, paths) = scanned(&[("deck.adoc", content)]);
+        let hover = resolve_hover(content, Position::new(3, 2), &paths[0], Some(&ws)).unwrap();
+        assert!(hover.contains("https://kroki.io"), "{hover}");
+    }
+
+    #[test]
+    fn test_hover_diagram_style_for_a_java_type_names_java() {
+        let content = "[plantuml]\n----\n@startuml\n----\n";
+        let hover =
+            resolve_hover(content, Position::new(0, 3), Path::new("/doc.adoc"), None).unwrap();
+        assert!(hover.contains("Java"), "{hover}");
+    }
+
+    #[test]
+    fn test_hover_beside_the_diagram_style_is_empty() {
+        let content = "[d2,login,svg]\n----\na -> b\n----\n";
+        assert!(
+            resolve_hover(content, Position::new(0, 6), Path::new("/doc.adoc"), None).is_none()
+        );
+        let other = "[source,d2]\n----\na -> b\n----\n";
+        assert!(resolve_hover(other, Position::new(0, 9), Path::new("/doc.adoc"), None).is_none());
+    }
+    fn make_executable(path: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn test_hover_diagram_style_says_when_the_wrapper_cannot_run() {
+        let (_tmp, ws, paths) = scanned(&[("deck.adoc", DECK), ("d2wrap", "#!/bin/sh\n")]);
+        let hover = resolve_hover(DECK, Position::new(3, 2), &paths[0], Some(&ws)).unwrap();
+        assert!(hover.contains("cannot run"), "{hover}");
+        assert!(hover.contains(&paths[1].display().to_string()), "{hover}");
+        assert!(hover.contains("PATH"), "{hover}");
+    }
+
+    #[test]
+    fn test_hover_diagram_style_says_when_the_wrapper_is_missing() {
+        let (_tmp, ws, paths) = scanned(&[("deck.adoc", DECK)]);
+        let hover = resolve_hover(DECK, Position::new(3, 2), &paths[0], Some(&ws)).unwrap();
+        assert!(hover.contains("cannot run"), "{hover}");
+        assert!(hover.contains("PATH"), "{hover}");
+    }
+    #[test]
+    fn test_hover_diagram_style_skips_a_broken_attribute_for_a_working_one() {
+        let content = "= Deck\n:graphvizdot: {docdir}/old-dot\n:dot: {docdir}/dot\n\n[graphviz]\n----\ndigraph {}\n----\n";
+        let (_tmp, ws, paths) = scanned(&[("deck.adoc", content), ("dot", "#!/bin/sh\n")]);
+        make_executable(&paths[1]);
+        let hover = resolve_hover(content, Position::new(4, 2), &paths[0], Some(&ws)).unwrap();
+        assert!(hover.contains("old-dot"), "{hover}");
+        assert!(hover.contains("cannot run"), "{hover}");
+        assert!(
+            hover.contains(&format!("Runs `{}`", paths[1].display())),
+            "{hover}"
+        );
+        assert!(!hover.contains("from the PATH"), "{hover}");
+    }
+    #[test]
+    fn test_hover_diagram_style_ignores_a_secondary_program_attribute() {
+        let content = "= Deck\n:pdf2svg: {docdir}/pdf2svg\n\n[tikz]\n----\n\\draw;\n----\n";
+        let (_tmp, ws, paths) = scanned(&[("deck.adoc", content), ("pdf2svg", "#!/bin/sh\n")]);
+        make_executable(&paths[1]);
+        let hover = resolve_hover(content, Position::new(3, 2), &paths[0], Some(&ws)).unwrap();
+        assert!(hover.contains("`pdflatex`"), "{hover}");
+        assert!(hover.contains("from the PATH"), "{hover}");
+        assert!(!hover.contains("Runs `/"), "{hover}");
     }
 }

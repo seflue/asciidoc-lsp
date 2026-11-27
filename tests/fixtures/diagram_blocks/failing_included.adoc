@@ -1,0 +1,6 @@
+= Deck
+:d2: {docdir}/fake-d2
+
+intro
+
+include::sections/failing.adoc[]

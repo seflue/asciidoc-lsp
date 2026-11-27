@@ -16,6 +16,14 @@ Before 1.0, a minor version may contain breaking changes.
 - Preview renders diagrams (`[d2]`, `[plantuml]`, `d2::file.d2[]` ...) when the
   `asciidoctor-diagram` gem is installed, with the tools and wrappers the
   document names. `initializationOptions.preview.diagrams: false` turns it off.
+- Diagram language features: block styles (`[d2`) and block macro names
+  (`d2::`) complete, the macro target completes and opens relative to the
+  top-level document, and a program attribute (`:d2: {docdir}/d2wrap`) opens
+  its file. A program that does not exist or is not executable is an error
+  (asciidoctor-diagram would silently use the one on the `PATH`); a diagram
+  type in use whose program is not on the `PATH` is a warning. Hover on a
+  block style names the program in use. Diagrams the preview fails to render
+  show as diagnostics on their block.
 - Path completion in the value of an attribute entry, once the value holds
   a `/` (`:testdir: {docdir}/../`). `{docdir}` and relative paths start from
   the top-level document's folder.

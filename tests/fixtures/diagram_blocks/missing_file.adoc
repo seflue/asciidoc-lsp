@@ -1,0 +1,10 @@
+= Deck
+:d2: {docdir}/fake-d2
+
+before the macro
+
+d2::diagrams/missing.d2[format=svg]
+
+Inline: `d2::path/to/file.d2[]` stays in its paragraph.
+
+after the macro

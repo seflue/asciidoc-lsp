@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use crate::anchor_scope::{AnchorScope, CatalogCache};
+use crate::diagram_tools::ToolEnv;
 use crate::paths::{display_path, is_uri, resolve_doc_target};
 use crate::targets::{ImageOutcome, Readings, Target, TargetResult};
 use crate::types::{
@@ -141,6 +142,17 @@ fn declared_tags<'a>(
 pub fn collect_diagnostics(
     root: &Path,
     workspace: &Workspace,
+) -> HashMap<PathBuf, Vec<Diagnostic>> {
+    collect_diagnostics_with(root, workspace, &ToolEnv::from_process())
+}
+
+/// [`collect_diagnostics`] with the programs of diagrams looked for in
+/// `tools`, not in the environment of the process.
+#[must_use]
+pub fn collect_diagnostics_with(
+    root: &Path,
+    workspace: &Workspace,
+    tools: &ToolEnv,
 ) -> HashMap<PathBuf, Vec<Diagnostic>> {
     let documents = &workspace.documents;
     let graph = &workspace.include_graph;
@@ -540,6 +552,12 @@ pub fn collect_diagnostics(
                 },
             });
         }
+    }
+
+    // 10. Programs of diagrams, for the diagram types each top-level document
+    // uses.
+    for diag in crate::diagram_tools::collect(workspace, &catalogs, tools) {
+        diags.entry(diag.file.clone()).or_default().push(diag);
     }
 
     diags

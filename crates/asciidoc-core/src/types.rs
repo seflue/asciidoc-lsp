@@ -169,6 +169,22 @@ pub struct IncludeEdge {
     pub placement: Placement,
 }
 
+/// A diagram of asciidoctor-diagram: a block, `[d2,…]` above a delimited
+/// block, or a block macro, `d2::path[]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiagramUse {
+    /// The registered name: the block style or the name before the `::`.
+    pub name: String,
+    /// The 1-based line of the attribute line or of the macro.
+    pub line: usize,
+    /// The 1-based line asciidoctor-diagram reports the diagram at: where the
+    /// block opens (the delimiter line below the attribute lines), or the
+    /// line of the macro.
+    pub opener: usize,
+    /// The target of a block macro; `None` for a block.
+    pub target: Option<String>,
+}
+
 #[derive(Debug, PartialEq)]
 pub struct DocumentModel {
     pub path: PathBuf,
@@ -178,6 +194,8 @@ pub struct DocumentModel {
     /// Image macros Asciidoctor renders, in document order; the text of a
     /// listing or literal block is none.
     pub images: Vec<ImageMacro>,
+    /// The diagram blocks and macros, in document order.
+    pub diagrams: Vec<DiagramUse>,
     pub anchors: Vec<Anchor>,
     /// The titles of blocks with an ID, by the line of the ID.
     pub block_titles: Vec<BlockTitle>,
@@ -398,6 +416,29 @@ pub enum DiagnosticKind {
     /// name for the block kind, `delimiter` the delimiter that closes the block,
     /// e.g. `----`.
     UnterminatedBlock { context: String, delimiter: String },
+    /// A diagram program attribute whose file does not exist: the gem
+    /// silently falls back to `fallback` on the `PATH`.
+    DiagramProgramMissing {
+        attribute: String,
+        /// The value as the top-level document reads it, normalised.
+        path: PathBuf,
+        fallback: String,
+        /// The top-level documents where it is missing when several read the
+        /// entry; empty otherwise.
+        documents: Vec<PathBuf>,
+    },
+    /// A diagram program attribute whose file is not executable: the gem
+    /// silently falls back to `fallback` on the `PATH`.
+    DiagramProgramNotExecutable {
+        attribute: String,
+        path: PathBuf,
+        fallback: String,
+        /// As in `DiagramProgramMissing`.
+        documents: Vec<PathBuf>,
+    },
+    /// A diagram type the document uses, with no program attribute set, whose
+    /// `program` is not on the `PATH` (`java` for a type that runs on Java).
+    DiagramToolNotOnPath { diagram: String, program: String },
 }
 
 /// A build in which an image is missing, see [`DiagnosticKind::ImageNotFound`].
@@ -430,6 +471,31 @@ pub fn imagesdir_note(
         Some(origin) => format!("imagesdir from {}:{}", file_name(&origin.file), origin.line),
         None => "imagesdir not set in this build".to_string(),
     }
+}
+
+/// The message of a diagram program that cannot run: what is wrong, that the
+/// gem uses `fallback` from the `PATH` instead without saying so, and the
+/// documents where it happens when several read the entry.
+fn write_program_problem(
+    f: &mut fmt::Formatter<'_>,
+    problem: &str,
+    fallback: &str,
+    documents: &[PathBuf],
+) -> fmt::Result {
+    // A path is another attribute's program, a name is a command on the PATH.
+    if Path::new(fallback).is_absolute() {
+        write!(f, "{problem}; asciidoctor-diagram uses {fallback} instead")?;
+    } else {
+        write!(
+            f,
+            "{problem}; asciidoctor-diagram falls back to {fallback} on the PATH"
+        )?;
+    }
+    if documents.is_empty() {
+        return Ok(());
+    }
+    let documents: Vec<_> = documents.iter().map(|d| d.display().to_string()).collect();
+    write!(f, " (in {})", documents.join(", "))
 }
 
 impl fmt::Display for DiagnosticKind {
@@ -582,6 +648,40 @@ impl fmt::Display for DiagnosticKind {
             DiagnosticKind::UnterminatedBlock { context, delimiter } => {
                 write!(f, "Unterminated {context} block: no closing {delimiter}")
             }
+            DiagnosticKind::DiagramProgramMissing {
+                attribute,
+                path,
+                fallback,
+                documents,
+            } => write_program_problem(
+                f,
+                &format!(
+                    ":{attribute}: names {}, which does not exist",
+                    path.display()
+                ),
+                fallback,
+                documents,
+            ),
+            DiagnosticKind::DiagramProgramNotExecutable {
+                attribute,
+                path,
+                fallback,
+                documents,
+            } => write_program_problem(
+                f,
+                &format!(
+                    ":{attribute}: names {}, which is not executable",
+                    path.display()
+                ),
+                fallback,
+                documents,
+            ),
+            DiagnosticKind::DiagramToolNotOnPath { diagram, program } => {
+                write!(
+                    f,
+                    "{diagram} diagrams need {program}, which is not on the PATH"
+                )
+            }
         }
     }
 }
@@ -660,6 +760,7 @@ impl DocumentModel {
             includes: vec![],
             xrefs: vec![],
             images: vec![],
+            diagrams: vec![],
             anchors: vec![],
             block_titles: vec![],
             attributes: vec![],

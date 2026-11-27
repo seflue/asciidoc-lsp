@@ -9,6 +9,7 @@ use tower_lsp_server::ls_types::{
 
 use asciidoc_core::anchor_scope::{AnchorScope, CatalogCache};
 use asciidoc_core::builtin_attributes::{BuiltinValues, BUILTIN_ATTRIBUTES};
+use asciidoc_core::diagram_types::{self, DIAGRAM_TYPES};
 use asciidoc_core::revealjs;
 use asciidoc_core::targets::{document_dir, is_same_file, BaseDir, Target};
 use asciidoc_core::types::{AnchorKind, AnchorLocation};
@@ -330,6 +331,8 @@ pub(crate) enum CompletionContext {
     IncludePath { prefix: String, span: TargetSpan },
     /// `image::prefix` — image path completion
     ImagePath { prefix: String, span: TargetSpan },
+    /// `d2::prefix` — the file of a diagram block macro
+    DiagramPath { prefix: String, span: TargetSpan },
     /// `{prefix` — attribute reference; `}` may already follow the cursor.
     /// Also an attribute name in an `ifdef::`/`ifndef::` directive (`closing`
     /// is then `""`).
@@ -685,6 +688,33 @@ pub(crate) fn detect_completion_context(content: &str, pos: Position) -> Option<
         return None;
     }
 
+    // Priority 1d: the target of a diagram block macro (`d2::path`). The name
+    // starts the line and the target starts right after the `::`: a blank
+    // there is a description list term. A `[` closes the macro.
+    if let Some((_, prefix)) = before_cursor
+        .split_once("::")
+        .filter(|(name, prefix)| {
+            diagram_types::find(name).is_some() && !prefix.starts_with(char::is_whitespace)
+        })
+        .filter(|(_, prefix)| !prefix.contains('['))
+    {
+        let prefix_start = before_cursor.len() - prefix.len();
+        if let Some(brace_pos) = prefix.rfind('{') {
+            let after_brace = &prefix[brace_pos + 1..];
+            if !after_brace.contains('}') {
+                return Some(CompletionContext::Attribute {
+                    prefix: after_brace.to_string(),
+                    span: attr_span_from(prefix_start + brace_pos + 1),
+                    closing: attr_close,
+                });
+            }
+        }
+        return Some(CompletionContext::DiagramPath {
+            prefix: prefix.to_string(),
+            span: path_span_from(prefix_start, block_macro_extends(0)),
+        });
+    }
+
     // Priority 1a: include:: (longest trigger)
     if let Some(idx) = before_cursor.rfind("include::") {
         let prefix_start = idx + "include::".len();
@@ -944,13 +974,19 @@ pub(crate) fn detect_completion_context(content: &str, pos: Position) -> Option<
         });
     }
 
-    // Priority 6: BlockMacro — only lowercase at line start, AND must match catalog
-    if !before_cursor.is_empty()
+    // Priority 6: BlockMacro — only lowercase at line start, AND must match
+    // the catalog or a diagram type (names such as `d2` hold digits).
+    if before_cursor.starts_with(|c: char| c.is_ascii_lowercase())
         && before_cursor == before_cursor.trim()
-        && before_cursor.chars().all(|c| c.is_ascii_lowercase())
-        && BLOCK_MACROS
+        && before_cursor
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        && (BLOCK_MACROS
             .iter()
             .any(|e| e.name.starts_with(before_cursor))
+            || DIAGRAM_TYPES
+                .iter()
+                .any(|ty| ty.name.starts_with(before_cursor)))
     {
         return Some(CompletionContext::BlockMacro {
             prefix: before_cursor.to_string(),
@@ -1346,7 +1382,10 @@ fn path_listings(
     if let Some(ws) = ws {
         return CatalogCache::new(ws).base_dirs(doc_path, line, target);
     }
-    let (Target::Xref(prefix) | Target::Include(prefix) | Target::Image(prefix)) = *target;
+    let (Target::Xref(prefix)
+    | Target::Include(prefix)
+    | Target::Image(prefix)
+    | Target::Diagram(prefix)) = *target;
     vec![BaseDir {
         dir: document_dir(doc_path, None).to_path_buf(),
         prefix: prefix.to_string(),
@@ -1502,6 +1541,20 @@ pub(crate) fn resolve_include_completions(
     )
 }
 
+/// Resolve the path of a diagram block macro by listing every visible file
+/// and folder from the folder of each top-level document that reads the
+/// line: asciidoctor-diagram resolves the target there, not beside the file.
+pub(crate) fn resolve_diagram_completions(
+    prefix: &str,
+    doc_path: &Path,
+    line: usize,
+    ws: Option<&Workspace>,
+    span: TargetSpan,
+) -> Vec<CompletionItem> {
+    let listings = path_listings(doc_path, line, ws, &Target::Diagram(prefix));
+    resolve_path_completions(prefix, &listings, PathCompletionFilter::Visible, "[]", span)
+}
+
 /// Resolve image path completions by listing image files from the document's
 /// `imagesdir` directory, filtered by the typed prefix.
 pub(crate) fn resolve_image_completions(
@@ -1588,6 +1641,41 @@ pub(crate) fn resolve_attribute_completions(
 /// Resolve block macro completions filtered by prefix.
 fn resolve_block_macro_completions(prefix: &str) -> Vec<CompletionItem> {
     resolve_syntax_catalog(BLOCK_MACROS, prefix, CompletionItemKind::KEYWORD)
+}
+
+/// The diagram types whose name starts with `prefix`, as block macros
+/// (`d2::`) with a slot for the target.
+fn resolve_diagram_macro_completions(prefix: &str) -> Vec<CompletionItem> {
+    DIAGRAM_TYPES
+        .iter()
+        .filter(|ty| ty.name.starts_with(prefix))
+        .map(|ty| CompletionItem {
+            label: format!("{}::", ty.name),
+            kind: Some(CompletionItemKind::KEYWORD),
+            detail: Some(ty.describe()),
+            insert_text: Some(format!("{}::${{1:path}}[]", ty.name)),
+            insert_text_format: Some(InsertTextFormat::SNIPPET),
+            ..Default::default()
+        })
+        .collect()
+}
+
+/// The diagram types that have a block form and start with `prefix`
+/// (ASCII case-insensitive), each replacing the style token `span`.
+fn resolve_diagram_style_completions(prefix: &str, span: TargetSpan) -> Vec<CompletionItem> {
+    DIAGRAM_TYPES
+        .iter()
+        .filter(|ty| ty.block && starts_with_ignore_case(ty.name, prefix))
+        .map(|ty| {
+            block_attribute_item(
+                ty.name,
+                &ty.describe(),
+                CompletionItemKind::KEYWORD,
+                span,
+                ty.name.to_string(),
+            )
+        })
+        .collect()
 }
 
 /// Resolve admonition completions filtered by prefix.
@@ -1934,6 +2022,9 @@ pub(crate) fn resolve_completions(
         CompletionContext::ImagePath { prefix, span } => {
             resolve_image_completions(&prefix, doc_path, line, ws, span)
         }
+        CompletionContext::DiagramPath { prefix, span } => {
+            resolve_diagram_completions(&prefix, doc_path, line, ws, span)
+        }
         CompletionContext::Attribute {
             prefix,
             span,
@@ -1942,7 +2033,11 @@ pub(crate) fn resolve_completions(
         CompletionContext::AttributeValuePath { prefix, span } => {
             resolve_attribute_value_path_completions(&prefix, doc_path, line, ws, span)
         }
-        CompletionContext::BlockMacro { prefix } => resolve_block_macro_completions(&prefix),
+        CompletionContext::BlockMacro { prefix } => {
+            let mut items = resolve_block_macro_completions(&prefix);
+            items.extend(resolve_diagram_macro_completions(&prefix));
+            items
+        }
         CompletionContext::Admonition { prefix } => resolve_admonition_completions(&prefix),
         CompletionContext::DocumentAttribute { prefix } => {
             resolve_doc_attribute_completions(&prefix)
@@ -1952,7 +2047,9 @@ pub(crate) fn resolve_completions(
         }
         CompletionContext::BlockStyle { prefix, span } => {
             let in_deck = ws.is_some_and(|ws| revealjs::is_in_deck(ws, doc_path));
-            resolve_block_style_completions(&prefix, span, in_deck)
+            let mut items = resolve_block_style_completions(&prefix, span, in_deck);
+            items.extend(resolve_diagram_style_completions(&prefix, span));
+            items
         }
         CompletionContext::BlockToken { kind, prefix, span } => {
             if ws.is_some_and(|ws| revealjs::is_in_deck(ws, doc_path)) {
@@ -2314,6 +2411,7 @@ mod tests {
                     includes: vec![],
                     xrefs: vec![],
                     images: vec![],
+                    diagrams: vec![],
                     anchors: vec![],
                     block_titles: vec![],
                     attributes: vec![],
@@ -4459,7 +4557,10 @@ mod tests {
     #[test]
     fn test_block_styles_stay_offered_in_a_deck() {
         let (_dir, ws, [deck, ..]) = deck_workspace();
-        assert_eq!(labels_at_end(&ws, &deck, "[NO"), ["NOTE", "normal"]);
+        assert_eq!(
+            labels_at_end(&ws, &deck, "[NO"),
+            ["NOTE", "normal", "nomnoml"]
+        );
         assert_eq!(labels_at_end(&ws, &deck, "[source,ru"), ["ruby", "rust"]);
     }
 
@@ -6067,5 +6168,175 @@ mod tests {
             result.ends_with("ction more text"),
             "rest of the word was replaced: {result}"
         );
+    }
+    // --- Diagram types: block style and block macro name ---
+
+    /// The labels completion offers after typing `typed` in an empty document.
+    fn labels_for_typed(typed: &str) -> Vec<String> {
+        let column = u32::try_from(typed.len()).unwrap();
+        let ctx = detect_completion_context(typed, Position::new(0, column))
+            .unwrap_or_else(|| panic!("no completion context for {typed:?}"));
+        resolve_completions(ctx, Path::new("/doc.adoc"), 1, None)
+            .into_iter()
+            .map(|item| item.label)
+            .collect()
+    }
+
+    #[test]
+    fn test_block_style_offers_diagram_types() {
+        let labels = labels_for_typed("[d2");
+        assert!(labels.contains(&"d2".to_string()), "{labels:?}");
+        let labels = labels_for_typed("[plant");
+        assert_eq!(labels, ["plantuml"]);
+    }
+
+    #[test]
+    fn test_block_style_offers_no_macro_only_diagram_type() {
+        assert!(labels_for_typed("[mem").is_empty());
+    }
+
+    #[test]
+    fn test_block_style_edit_replaces_the_typed_style() {
+        let result = accept_at_cursor(Path::new("/doc.adoc"), None, "[merm|", "mermaid");
+        assert_eq!(result, "[mermaid");
+    }
+
+    #[test]
+    fn test_diagram_macro_names_are_offered_at_line_start() {
+        let labels = labels_for_typed("d");
+        assert!(labels.contains(&"d2::".to_string()), "{labels:?}");
+        assert!(labels.contains(&"ditaa::".to_string()), "{labels:?}");
+        assert!(!labels.contains(&"mermaid::".to_string()), "{labels:?}");
+    }
+
+    #[test]
+    fn test_diagram_macro_names_with_digits_are_detected() {
+        assert_eq!(labels_for_typed("d2"), ["d2::"]);
+        assert_eq!(labels_for_typed("code128b"), ["code128b::"],);
+    }
+
+    #[test]
+    fn test_diagram_macro_inserts_a_snippet_with_target_slot() {
+        let items = {
+            let ctx = detect_completion_context("mer", Position::new(0, 3)).unwrap();
+            resolve_completions(ctx, Path::new("/doc.adoc"), 1, None)
+        };
+        let mermaid = items.iter().find(|i| i.label == "mermaid::").unwrap();
+        assert_eq!(mermaid.insert_text.as_deref(), Some("mermaid::${1:path}[]"));
+        assert_eq!(mermaid.insert_text_format, Some(InsertTextFormat::SNIPPET));
+    }
+
+    #[test]
+    fn test_diagram_macro_names_do_not_swallow_include() {
+        let labels = labels_for_typed("inc");
+        assert_eq!(labels, ["include::"]);
+    }
+    // --- Diagram macro targets ---
+
+    /// A book that includes `sections/login.adoc`; the diagram files live
+    /// beside the book, a decoy beside the section.
+    fn diagram_book() -> (tempfile::TempDir, Workspace, Vec<PathBuf>) {
+        scanned(&[
+            ("book.adoc", "= Book\n\ninclude::sections/login.adoc[]\n"),
+            ("sections/login.adoc", "d2::\n"),
+            ("diagrams/policy.d2", "a -> b\n"),
+            ("diagrams/login.d2", "a -> b\n"),
+            ("sections/local.d2", "decoy\n"),
+        ])
+    }
+
+    #[test]
+    fn test_detect_diagram_macro_target() {
+        assert_eq!(
+            detect_completion_context("d2::diagrams/", Position::new(0, 13)),
+            Some(CompletionContext::DiagramPath {
+                prefix: "diagrams/".into(),
+                span: span(4, 13)
+            })
+        );
+    }
+
+    #[test]
+    fn test_diagram_macro_target_is_not_a_description_list_term() {
+        assert_ne!(
+            detect_completion_context("d2:: a term", Position::new(0, 11)),
+            Some(CompletionContext::DiagramPath {
+                prefix: " a term".into(),
+                span: span(4, 11)
+            })
+        );
+    }
+
+    #[test]
+    fn test_diagram_macro_target_completes_from_the_top_level_document() {
+        let (_tmp, ws, paths) = diagram_book();
+        let result = accept_at_cursor(&paths[1], Some(&ws), "d2::diagrams/pol|", "policy.d2");
+        assert_eq!(result, "d2::diagrams/policy.d2[]");
+        let ctx = detect_completion_context("d2::", Position::new(0, 4)).unwrap();
+        let labels: Vec<String> = resolve_completions(ctx, &paths[1], 1, Some(&ws))
+            .into_iter()
+            .map(|item| item.label)
+            .collect();
+        assert!(labels.contains(&"diagrams/".to_string()), "{labels:?}");
+        assert!(!labels.contains(&"local.d2".to_string()), "{labels:?}");
+    }
+
+    #[test]
+    fn test_diagram_macro_target_without_a_workspace_lists_the_documents_folder() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("policy.d2"), "a -> b\n").unwrap();
+        let doc = dir.path().join("doc.adoc");
+        let result = accept_at_cursor(&doc, None, "plantuml::pol|", "policy.d2");
+        assert_eq!(result, "plantuml::policy.d2[]");
+    }
+
+    #[test]
+    fn test_diagram_macro_target_before_existing_brackets_keeps_them() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("policy.d2"), "a -> b\n").unwrap();
+        let doc = dir.path().join("doc.adoc");
+        let result = accept_at_cursor(&doc, None, "d2::pol|[policy,svg]", "policy.d2");
+        assert_eq!(result, "d2::policy.d2[policy,svg]");
+    }
+
+    #[test]
+    fn test_diagram_macro_target_closed_by_brackets_offers_nothing() {
+        assert_eq!(
+            detect_completion_context("d2::policy.d2[po", Position::new(0, 16)),
+            None
+        );
+    }
+
+    #[test]
+    fn test_diagram_macro_target_offers_attribute_names_in_braces() {
+        assert!(matches!(
+            detect_completion_context("d2::{doc", Position::new(0, 8)),
+            Some(CompletionContext::Attribute { .. })
+        ));
+    }
+
+    #[test]
+    fn test_include_inside_a_diagram_block_completes_from_the_including_file() {
+        let (_tmp, ws, paths) = diagram_book();
+        let result = accept_after_lines(
+            &paths[1],
+            Some(&ws),
+            &["[d2,login,svg]", "----"],
+            "include::../diagrams/lo|",
+            "login.d2",
+        );
+        assert_eq!(result, "include::../diagrams/login.d2[${1:opts}]");
+    }
+    #[test]
+    fn test_program_attribute_value_completes_the_wrapper_path() {
+        let (_tmp, ws, paths) = scanned(&[
+            ("deck.adoc", "= Deck\n:d2: {docdir}/\n"),
+            ("d2wrap", "#!/bin/sh\n"),
+        ]);
+        let content = "= Deck\n:d2: {docdir}/d2w\n";
+        let ctx = detect_attribute_value_path(content, Position::new(1, 16)).unwrap();
+        let items = resolve_completions(ctx, &paths[0], 2, Some(&ws));
+        let wrapper = items.iter().find(|item| item.label == "d2wrap").unwrap();
+        assert_eq!(new_text(wrapper), "{docdir}/d2wrap");
     }
 }

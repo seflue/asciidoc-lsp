@@ -1,0 +1,8 @@
+= Deck
+:d2: {docdir}/fake-d2
+
+Inline: d2:diagrams/broken.d2[format=svg] end.
+
+after the paragraph
+
+last paragraph

@@ -374,6 +374,7 @@ pub fn parse_single_file(
         includes: includes_raw,
         xrefs,
         images,
+        diagrams: crate::extractors::extract_diagrams(root_node, source.as_bytes()),
         anchors,
         block_titles,
         attributes: file_attrs,

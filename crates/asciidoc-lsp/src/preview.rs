@@ -69,7 +69,7 @@ use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
 
 use crate::preview_converter::{
-    self, Convert, ConvertOutcome, ConvertRequest, TocMode, TocPlacement,
+    self, Convert, ConvertOutcome, ConvertRequest, RenderError, TocMode, TocPlacement,
 };
 
 const PAGE: &str = include_str!("../assets/preview/index.html");
@@ -487,6 +487,15 @@ impl Shared {
     }
 }
 
+/// What a finished run of the preview logged about diagrams that failed to
+/// render: every successful run reports, with none when all rendered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderReport {
+    /// The document the run converted.
+    pub document: PathBuf,
+    pub errors: Vec<RenderError>,
+}
+
 /// A running preview server and the converter feeding it.
 ///
 /// Dropping it stops accepting connections and ends the converter worker.
@@ -498,6 +507,9 @@ pub struct Preview {
     convert: preview_converter::ConvertHandle,
     /// The receiving end of the page actions, until someone takes it.
     actions: Mutex<Option<mpsc::Receiver<PageAction>>>,
+    /// The receiving end of the render reports, until someone takes it. It
+    /// ends when the preview is dropped.
+    reports: Mutex<Option<mpsc::UnboundedReceiver<RenderReport>>>,
     tasks: [JoinHandle<()>; 2],
 }
 
@@ -547,16 +559,19 @@ impl Preview {
         let url = format!("http://127.0.0.1:{port}/{}/", shared.token);
         let (convert, outcomes) = preview_converter::spawn(converter, debounce);
         let accept = tokio::spawn(accept_loop(listener, Arc::clone(&shared)));
+        let (report_tx, reports) = mpsc::unbounded_channel();
         let pump = tokio::spawn(pump_outcomes(
             outcomes,
             convert.latest_generation(),
             Arc::clone(&shared),
+            report_tx,
         ));
         Ok(Self {
             shared,
             url,
             convert,
             actions: Mutex::new(Some(action_receiver)),
+            reports: Mutex::new(Some(reports)),
             tasks: [accept, pump],
         })
     }
@@ -565,6 +580,13 @@ impl Preview {
     /// gets them; later calls get `None`.
     pub fn take_actions(&self) -> Option<mpsc::Receiver<PageAction>> {
         self.actions.lock().take()
+    }
+
+    /// The render reports of the runs, in order. Only the first call gets
+    /// them; later calls get `None`. The receiver ends when the preview is
+    /// dropped.
+    pub fn take_render_reports(&self) -> Option<mpsc::UnboundedReceiver<RenderReport>> {
+        self.reports.lock().take()
     }
 
     /// The URL of the page, token included.
@@ -679,11 +701,20 @@ async fn pump_outcomes(
     mut outcomes: mpsc::UnboundedReceiver<ConvertOutcome>,
     latest: Arc<AtomicU64>,
     shared: Arc<Shared>,
+    reports: mpsc::UnboundedSender<RenderReport>,
 ) {
     while let Some(outcome) = outcomes.recv().await {
         // A newer request exists: its own outcome is on the way.
         if outcome.is_stale(&latest) {
             continue;
+        }
+        // A run that failed as a whole tells nothing new about the diagrams.
+        if outcome.result.is_ok() {
+            // Nobody listening is fine.
+            let _ = reports.send(RenderReport {
+                document: outcome.file.clone(),
+                errors: outcome.render_errors.clone(),
+            });
         }
         shared.publish_outcome(outcome);
     }

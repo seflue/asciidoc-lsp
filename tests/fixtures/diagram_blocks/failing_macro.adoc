@@ -1,0 +1,4 @@
+= Deck
+:d2: {docdir}/fake-d2
+
+d2::diagrams/broken.d2[]

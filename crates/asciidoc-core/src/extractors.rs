@@ -1,7 +1,7 @@
 use crate::preprocessor::directive;
 use crate::types::{
-    Anchor, AttributeDef, AttributeRef, BlockTitle, Directive, HeaderEntry, HeaderLine, ImageMacro,
-    IncludeMacro, Placement, Section, Span, UnterminatedBlock, Xref,
+    Anchor, AttributeDef, AttributeRef, BlockTitle, DiagramUse, Directive, HeaderEntry, HeaderLine,
+    ImageMacro, IncludeMacro, Placement, Section, Span, UnterminatedBlock, Xref,
 };
 
 // --- Block-level extractors (work on block parse tree) ---
@@ -33,6 +33,114 @@ pub fn extract_block_images(node: tree_sitter::Node, source: &[u8]) -> Vec<Image
         &mut results,
     );
     results
+}
+
+/// The diagram blocks and block macros of asciidoctor-diagram, in document
+/// order.
+///
+/// A block is an attribute line whose style (the first slot) is a registered
+/// name. A block macro is a `block_macro` node of a registered name; the
+/// grammar names only lowercase letters, so `d2::path[]` and the like reach
+/// the tree as the first line of a paragraph, which Asciidoctor reads as a
+/// block macro, too. A macro line in the middle of a paragraph or in a
+/// listing is none.
+#[must_use]
+pub fn extract_diagrams(node: tree_sitter::Node, source: &[u8]) -> Vec<DiagramUse> {
+    let mut results = Vec::new();
+    walk_for_diagrams(node, source, &mut results);
+    results
+}
+
+fn walk_for_diagrams(node: tree_sitter::Node, source: &[u8], results: &mut Vec<DiagramUse>) {
+    let line = node.start_position().row + 1;
+    match node.kind() {
+        "element_attr" => {
+            let mut cursor = node.walk();
+            let style = node
+                .children(&mut cursor)
+                .find(|child| child.kind() == "positional_attr")
+                .and_then(|slot| find_child_text(slot, "block_style", source));
+            if let Some(name) =
+                style.filter(|name| crate::diagram_types::find_block(name).is_some())
+            {
+                let mut next = node.next_named_sibling();
+                while let Some(sibling) = next.filter(|sibling| {
+                    matches!(
+                        sibling.kind(),
+                        "element_attr" | "block_title" | "block_anchor"
+                    )
+                }) {
+                    next = sibling.next_named_sibling();
+                }
+                results.push(DiagramUse {
+                    name,
+                    line,
+                    opener: next.map_or(line, |block| block.start_position().row + 1),
+                    target: None,
+                });
+            }
+            return;
+        }
+        "block_macro" => {
+            if let Some(name) = find_child_text(node, "block_macro_name", source)
+                .filter(|name| crate::diagram_types::find(name).is_some())
+            {
+                results.push(DiagramUse {
+                    name,
+                    line,
+                    opener: line,
+                    target: Some(find_child_text(node, "target", source).unwrap_or_default()),
+                });
+            }
+            return;
+        }
+        "paragraph" => {
+            let mut cursor = node.walk();
+            let first = node
+                .children(&mut cursor)
+                .find(|child| child.kind() == "line")
+                .and_then(|first| first.utf8_text(source).ok());
+            if let Some((name, target)) = first.and_then(parse_block_macro_line) {
+                if crate::diagram_types::find(name).is_some() {
+                    results.push(DiagramUse {
+                        name: name.to_string(),
+                        line,
+                        opener: line,
+                        target: Some(target.to_string()),
+                    });
+                }
+            }
+            return;
+        }
+        _ => {}
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        walk_for_diagrams(child, source, results);
+    }
+}
+
+/// The name and target of a line that reads as a block macro,
+/// `name::target[attributes]`: no indent, a word as name, a target without
+/// blanks at its ends, and the closing `]` last on the line.
+fn parse_block_macro_line(line: &str) -> Option<(&str, &str)> {
+    let line = line.trim_end();
+    let (name, rest) = line.split_once("::")?;
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+    {
+        return None;
+    }
+    let target = &rest[..rest.find('[')?];
+    if !rest.ends_with(']')
+        || target.starts_with(char::is_whitespace)
+        || target.ends_with(char::is_whitespace)
+    {
+        return None;
+    }
+    Some((name, target))
 }
 
 /// What each line of `source` is to the reader of a document header, one per
@@ -2817,5 +2925,84 @@ mod tests {
         for source in sources {
             assert_eq!(unterminated(source), [], "{source:?}");
         }
+    }
+    fn diagrams_of(source: &str) -> Vec<(String, usize, Option<String>)> {
+        let mut p = parser::init_block_parser().unwrap();
+        let tree = parser::parse(&mut p, source).unwrap();
+        extract_diagrams(tree.root_node(), source.as_bytes())
+            .into_iter()
+            .map(|diagram| (diagram.name, diagram.line, diagram.target))
+            .collect()
+    }
+
+    fn block(name: &str, line: usize) -> (String, usize, Option<String>) {
+        (name.to_string(), line, None)
+    }
+
+    fn mac(name: &str, line: usize, target: &str) -> (String, usize, Option<String>) {
+        (name.to_string(), line, Some(target.to_string()))
+    }
+
+    #[test]
+    fn diagrams_find_blocks_by_their_style() {
+        let source = "[d2,login,svg,opts=inline,role=wide]\n----\na -> b\n----\n\n[plantuml]\n....\nx\n....\n";
+        assert_eq!(
+            diagrams_of(source),
+            vec![block("d2", 1), block("plantuml", 6)]
+        );
+    }
+
+    #[test]
+    fn diagrams_report_the_line_where_the_block_opens() {
+        let source = "text\n\n[d2,login]\n.Title\n----\na -> b\n----\n\nd2::x.d2[]\n";
+        let mut parser = parser::init_block_parser().unwrap();
+        let tree = parser::parse(&mut parser, source).unwrap();
+        let openers: Vec<(usize, usize)> = extract_diagrams(tree.root_node(), source.as_bytes())
+            .iter()
+            .map(|diagram| (diagram.line, diagram.opener))
+            .collect();
+        assert_eq!(openers, vec![(3, 5), (9, 9)]);
+    }
+
+    #[test]
+    fn diagrams_find_blocks_with_shorthand_after_the_style() {
+        assert_eq!(
+            diagrams_of("[mermaid#flow.wide]\n--\ngraph TD\n--\n"),
+            vec![block("mermaid", 1)]
+        );
+    }
+
+    #[test]
+    fn diagrams_ignore_other_styles_and_later_slots() {
+        assert!(diagrams_of("[source,d2]\n----\na\n----\n").is_empty());
+        assert!(diagrams_of("[quote,d2]\n____\na\n____\n").is_empty());
+    }
+
+    #[test]
+    fn diagrams_find_block_macros_with_and_without_digits_in_the_name() {
+        let source = "plantuml::a.puml[]\n\nd2::diagrams/policy.d2[policy,svg]\n";
+        assert_eq!(
+            diagrams_of(source),
+            vec![
+                mac("plantuml", 1, "a.puml"),
+                mac("d2", 3, "diagrams/policy.d2")
+            ]
+        );
+    }
+
+    #[test]
+    fn diagrams_ignore_a_macro_line_in_the_middle_of_a_paragraph() {
+        assert!(diagrams_of("text\nd2::x.d2[]\n").is_empty());
+    }
+
+    #[test]
+    fn diagrams_ignore_macro_lines_in_a_listing() {
+        assert!(diagrams_of("----\nd2::x.d2[]\n----\n").is_empty());
+    }
+
+    #[test]
+    fn diagrams_ignore_unknown_macros_and_malformed_lines() {
+        let source = "d3::x[]\n\nd2::x.d2\n\n d2::x.d2[]\n\nimage::a.png[]\n";
+        assert!(diagrams_of(source).is_empty());
     }
 }

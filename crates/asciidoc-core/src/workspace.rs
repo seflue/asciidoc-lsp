@@ -54,6 +54,8 @@ pub struct Workspace {
     pub(crate) documents: HashMap<PathBuf, DocumentModel>,
     /// How many ID catalogs were read, for tests and `explain`.
     pub(crate) catalog_builds: AtomicUsize,
+    /// How many reading-order walks of a document `scope` made.
+    scope_walks: AtomicUsize,
 }
 
 impl std::fmt::Debug for Workspace {
@@ -116,6 +118,7 @@ impl Workspace {
             include_graph,
             documents,
             catalog_builds: AtomicUsize::new(0),
+            scope_walks: AtomicUsize::new(0),
         }
     }
 
@@ -125,6 +128,14 @@ impl Workspace {
     #[must_use]
     pub fn catalog_builds(&self) -> usize {
         self.catalog_builds.load(Ordering::Relaxed)
+    }
+
+    /// How many times an attribute scope has been computed, each a walk of
+    /// a whole top-level document. A counter for tests, like
+    /// [`Self::catalog_builds`].
+    #[must_use]
+    pub fn scope_walks(&self) -> usize {
+        self.scope_walks.load(Ordering::Relaxed)
     }
 
     /// Create a new workspace with no documents or graph edges.
@@ -140,6 +151,7 @@ impl Workspace {
             include_graph: IncludeGraph::new(),
             documents: HashMap::new(),
             catalog_builds: AtomicUsize::new(0),
+            scope_walks: AtomicUsize::new(0),
         }
     }
 
@@ -314,6 +326,7 @@ impl Workspace {
 
     /// The scope on `line` of `file`, reading the document `root`.
     fn scope(&self, root: PathBuf, file: &Path, line: usize, preview: bool) -> AttributeScope<'_> {
+        self.scope_walks.fetch_add(1, Ordering::Relaxed);
         let mut walk = ReadingWalk {
             reference: (file, line),
             state: AttributeState::new(self, root.clone(), preview),

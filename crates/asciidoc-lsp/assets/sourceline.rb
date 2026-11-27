@@ -122,6 +122,60 @@ module AdocDiagramMark
   end
 end
 
+# Lets a caller set the place the reader reports as its mark, for one call.
+module AdocReaderMark
+  def cursor_at_mark
+    Thread.current[:adoc_lsp_mark] || super
+  end
+
+  def self.at(place)
+    return yield unless place
+
+    previous = Thread.current[:adoc_lsp_mark]
+    Thread.current[:adoc_lsp_mark] = place
+    begin
+      yield
+    ensure
+      Thread.current[:adoc_lsp_mark] = previous
+    end
+  end
+end
+Asciidoctor::Reader.prepend AdocReaderMark
+
+# Corrects two errors of asciidoctor-diagram's block and inline macros:
+# - The gem reads a macro's source file before its own error handling, so a
+#   missing file aborts the whole run. This logs the missing file the way the
+#   gem logs a diagram that failed to render, and puts the message in the
+#   macro's place.
+# - The gem places its errors at the reader's mark. Inline macros run while
+#   converting, when that mark is long past the paragraph; while an inline
+#   macro runs, the mark is the start of its paragraph instead.
+module AdocDiagramMacroErrors
+  def process(parent, target, attributes)
+    inline = is_a?(Asciidoctor::Extensions::InlineMacroProcessor)
+    place = inline && parent.source_location
+    AdocReaderMark.at(place) { super(parent, target, attributes) }
+  rescue SystemCallError => e
+    text = "Failed to generate image: #{e.message}"
+    location = place || parent.document.reader.cursor_at_mark
+    logger.error message_with_context(text, source_location: location)
+    if inline
+      create_inline(parent, :quoted, text, type: :monospaced)
+    else
+      Asciidoctor::Block.new(parent, :listing, source: text, attributes: attributes)
+    end
+  end
+
+  def self.install
+    %w[DiagramBlockMacroProcessor DiagramInlineMacroProcessor].each do |name|
+      next unless Asciidoctor::Diagram.const_defined?(name)
+
+      processor = Asciidoctor::Diagram.const_get(name)
+      processor.prepend self unless processor.ancestors.include?(self)
+    end
+  end
+end
+
 class SourceLinePreprocessor < Asciidoctor::Extensions::Preprocessor
   # The CLI has no --sourcemap in 2.0.x; the extension API turns it on.
   def process(doc, reader)
@@ -407,6 +461,10 @@ class ImageSrcPostprocessor < Asciidoctor::Extensions::Postprocessor
 end
 
 Asciidoctor::Extensions.register do
+  # A registry binds each processor's `process` when it activates its groups,
+  # before any preprocessor runs. This group is registered before the gem's,
+  # so the patch is in place when the gem's groups bind theirs.
+  AdocDiagramMacroErrors.install if defined?(Asciidoctor::Diagram)
   preprocessor SourceLinePreprocessor
   treeprocessor SourceLineTreeprocessor
   treeprocessor TocOverrideTreeprocessor

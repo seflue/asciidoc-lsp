@@ -61,6 +61,66 @@ pub enum ConvertError {
     StylesheetMissing,
 }
 
+/// A diagram that asciidoctor-diagram failed to render, as the gem logged it:
+/// `asciidoctor: ERROR: <file>: line N: Failed to generate image: …`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderError {
+    /// The file as the log names it, relative to the folder of the shown
+    /// document; `None` when the line names no place.
+    pub file: Option<String>,
+    /// The line in `file`, as the log counts it.
+    pub line: Option<usize>,
+    /// What follows the place, `Failed to generate image: …`, with the lines
+    /// the tool's own message runs on over.
+    pub message: String,
+}
+
+/// The render errors in the log `stderr` of an Asciidoctor run. A log entry
+/// starts at a line `asciidoctor: <level>: ` and runs on until the next one,
+/// since a tool's message may span several lines.
+fn parse_render_errors(stderr: &str) -> Vec<RenderError> {
+    let mut entries: Vec<Vec<&str>> = Vec::new();
+    for line in stderr.lines() {
+        if line.starts_with("asciidoctor: ") {
+            entries.push(vec![line]);
+        } else if let Some(entry) = entries.last_mut() {
+            entry.push(line);
+        }
+    }
+    entries
+        .into_iter()
+        .filter_map(|entry| {
+            let first = entry.first()?.strip_prefix("asciidoctor: ERROR: ")?;
+            let (file, line, head) = split_place(first);
+            let message = std::iter::once(head)
+                .chain(entry.iter().skip(1).copied())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let message = message.trim_end().to_owned();
+            message
+                .starts_with("Failed to generate image")
+                .then_some(RenderError {
+                    file,
+                    line,
+                    message,
+                })
+        })
+        .collect()
+}
+
+/// `<file>: line N: rest` as file, line and rest; a text without that place
+/// is all rest.
+fn split_place(text: &str) -> (Option<String>, Option<usize>, &str) {
+    let place = text.split_once(": line ").and_then(|(file, rest)| {
+        let (number, message) = rest.split_once(": ")?;
+        Some((file, number.parse::<usize>().ok()?, message))
+    });
+    match place {
+        Some((file, line, message)) => (Some(file.to_owned()), Some(line), message),
+        None => (None, None, text),
+    }
+}
+
 /// One document state to convert.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConvertRequest {
@@ -141,6 +201,9 @@ pub struct ConvertOutcome {
     pub result: Result<String, ConvertError>,
     /// Where the run left generated images, see [`Convert::generated_images`].
     pub generated_images: Option<PathBuf>,
+    /// The diagrams the run failed to render, see
+    /// [`Convert::take_render_errors`].
+    pub render_errors: Vec<RenderError>,
 }
 
 impl ConvertOutcome {
@@ -164,6 +227,12 @@ pub trait Convert: Send + Sync + 'static {
     /// generate (diagrams), if they do.
     fn generated_images(&self, _file: &Path) -> Option<PathBuf> {
         None
+    }
+
+    /// The diagrams the last run for `file` failed to render, taken from
+    /// what the run logged; a second call finds none.
+    fn take_render_errors(&self, _file: &Path) -> Vec<RenderError> {
+        Vec::new()
     }
 }
 
@@ -257,6 +326,7 @@ async fn run<C: Convert>(
         let outcome = ConvertOutcome {
             generation,
             generated_images: converter.generated_images(&request.file),
+            render_errors: converter.take_render_errors(&request.file),
             file: request.file,
             result,
         };
@@ -384,6 +454,9 @@ pub struct AsciidoctorConverter {
     root: Option<PathBuf>,
     /// Set once [`Self::enable_diagrams`] found asciidoctor-diagram.
     diagrams: Option<DiagramOutput>,
+    /// What the last run of each document logged as render errors, until
+    /// [`Convert::take_render_errors`] takes it.
+    render_errors: std::sync::Mutex<std::collections::HashMap<PathBuf, Vec<RenderError>>>,
 }
 
 impl AsciidoctorConverter {
@@ -405,6 +478,7 @@ impl AsciidoctorConverter {
             extension: PrivateFile::write("sourceline.rb", EXTENSION)?,
             root: None,
             diagrams: None,
+            render_errors: std::sync::Mutex::new(std::collections::HashMap::new()),
         })
     }
 
@@ -577,12 +651,27 @@ impl Convert for AsciidoctorConverter {
         if !output.status.success() {
             return Err(run_failed(&output));
         }
+        // The gem logs a failed diagram and goes on: the exit status is 0.
+        if let Ok(mut errors) = self.render_errors.lock() {
+            errors.insert(
+                request.file.clone(),
+                parse_render_errors(&String::from_utf8_lossy(&output.stderr)),
+            );
+        }
         written?;
         String::from_utf8(output.stdout).map_err(|_| ConvertError::InvalidOutput)
     }
 
     fn generated_images(&self, file: &Path) -> Option<PathBuf> {
         self.diagrams.as_ref().map(|output| output.folder_of(file))
+    }
+
+    fn take_render_errors(&self, file: &Path) -> Vec<RenderError> {
+        self.render_errors
+            .lock()
+            .ok()
+            .and_then(|mut errors| errors.remove(file))
+            .unwrap_or_default()
     }
 }
 
@@ -2218,5 +2307,134 @@ mod tests {
         assert_eq!(json, r#"{"/a.adoc":"x"}"#);
         drop(overlay);
         assert!(!dir.exists());
+    }
+    fn render_error(file: Option<&str>, line: Option<usize>, message: &str) -> RenderError {
+        RenderError {
+            file: file.map(str::to_owned),
+            line,
+            message: message.to_owned(),
+        }
+    }
+
+    #[test]
+    fn test_render_errors_are_read_from_the_log_lines_of_the_gem() {
+        let stderr = "asciidoctor: ERROR: sections/login.adoc: line 4: Failed to generate image: \
+                      d2 failed: bad source\n\n";
+        assert_eq!(
+            parse_render_errors(stderr),
+            [render_error(
+                Some("sections/login.adoc"),
+                Some(4),
+                "Failed to generate image: d2 failed: bad source"
+            )]
+        );
+    }
+
+    #[test]
+    fn test_a_render_error_runs_on_over_the_following_lines() {
+        let stderr = "asciidoctor: ERROR: a.adoc: line 9: Failed to generate image: d2 failed:\n\
+                      err: unexpected token\n  at line 3\n\nasciidoctor: ERROR: b.adoc: line 2: \
+                      Failed to generate image: second\n";
+        assert_eq!(
+            parse_render_errors(stderr),
+            [
+                render_error(
+                    Some("a.adoc"),
+                    Some(9),
+                    "Failed to generate image: d2 failed:\nerr: unexpected token\n  at line 3"
+                ),
+                render_error(Some("b.adoc"), Some(2), "Failed to generate image: second"),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_a_render_error_without_a_location_has_none() {
+        let stderr = "asciidoctor: ERROR: Failed to generate image: no tool\n";
+        assert_eq!(
+            parse_render_errors(stderr),
+            [render_error(
+                None,
+                None,
+                "Failed to generate image: no tool"
+            )]
+        );
+    }
+
+    #[test]
+    fn test_other_log_lines_are_not_render_errors() {
+        let stderr = "asciidoctor: WARNING: a.adoc: line 3: section title out of sequence\n\
+                      asciidoctor: ERROR: a.adoc: line 5: include file not found: x\n";
+        assert!(parse_render_errors(stderr).is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_a_failing_diagram_leaves_a_render_error_at_its_block() {
+        if !diagrams_available() {
+            return;
+        }
+        let tmp = crate::test_support::fixture_copy("diagram_blocks");
+        let (_, converter) = convert_diagram_doc_in(tmp.path(), "failing.adoc", true).await;
+        let file = tmp.path().canonicalize().unwrap().join("failing.adoc");
+        let errors = converter.take_render_errors(&file);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].file.as_deref(), Some("failing.adoc"));
+        assert_eq!(errors[0].line, Some(5));
+        assert!(
+            errors[0].message.contains("fake-d2 refuses this source"),
+            "{errors:?}"
+        );
+        assert!(converter.take_render_errors(&file).is_empty(), "taken once");
+    }
+
+    #[tokio::test]
+    async fn test_a_failing_inline_diagram_leaves_a_render_error_at_its_paragraph() {
+        if !diagrams_available() {
+            return;
+        }
+        let tmp = crate::test_support::fixture_copy("diagram_blocks");
+        let (_, converter) = convert_diagram_doc_in(tmp.path(), "failing_inline.adoc", true).await;
+        let file = tmp
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("failing_inline.adoc");
+        let errors = converter.take_render_errors(&file);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].line, Some(4), "{errors:?}");
+        assert!(
+            errors[0].message.contains("fake-d2 refuses this source"),
+            "{errors:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_a_missing_diagram_file_is_a_render_error_and_the_rest_converts() {
+        if !diagrams_available() {
+            return;
+        }
+        let tmp = crate::test_support::fixture_copy("diagram_blocks");
+        let (html, converter) = convert_diagram_doc_in(tmp.path(), "missing_file.adoc", true).await;
+        assert!(html.contains("before the macro"), "{html}");
+        assert!(html.contains("stays in its paragraph"), "{html}");
+        assert!(html.contains("after the macro"), "{html}");
+        assert!(html.contains("Failed to generate image"), "{html}");
+        let file = tmp.path().canonicalize().unwrap().join("missing_file.adoc");
+        let errors = converter.take_render_errors(&file);
+        let lines: Vec<_> = errors.iter().map(|error| error.line).collect();
+        assert_eq!(lines, [Some(6), Some(8)], "{errors:?}");
+        assert!(errors[0].message.contains("missing.d2"), "{errors:?}");
+        assert!(errors[1].message.contains("file.d2"), "{errors:?}");
+    }
+
+    #[tokio::test]
+    async fn test_a_successful_run_leaves_no_render_error() {
+        if !diagrams_available() {
+            return;
+        }
+        let tmp = crate::test_support::fixture_copy("diagram_blocks");
+        let (_, converter) = convert_diagram_doc_in(tmp.path(), "image.adoc", true).await;
+        let file = tmp.path().canonicalize().unwrap().join("image.adoc");
+        assert!(converter.take_render_errors(&file).is_empty());
     }
 }

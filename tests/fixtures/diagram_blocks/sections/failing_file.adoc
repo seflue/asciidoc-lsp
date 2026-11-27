@@ -1,0 +1,4 @@
+[d2,broken,svg,opts=inline]
+----
+include::../diagrams/broken.d2[]
+----

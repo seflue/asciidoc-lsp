@@ -42,6 +42,10 @@ pub enum Target<'t> {
     /// The whole target of an xref, file part and anchor: `id`, `#id`,
     /// `file.adoc`, `file.adoc#id`.
     Xref(&'t str),
+    /// The path of a diagram block macro, `d2::path[]`: asciidoctor-diagram
+    /// resolves it against the base directory of the top-level document, not
+    /// the folder of the file that holds the line.
+    Diagram(&'t str),
 }
 
 /// Which readings of a file a target resolves in.
@@ -78,6 +82,9 @@ pub enum TargetResult {
     Include(IncludeResult),
     /// Where the xref points, or why it is broken.
     Xref(Result<ResolvedXref, DiagnosticKind>),
+    /// The file a diagram macro names, resolved like an include from the
+    /// folder of the top-level document.
+    Diagram(IncludeResult),
 }
 
 /// Where an include points in one reading, resolved from the folder of the
@@ -168,6 +175,10 @@ impl<'ws> CatalogCache<'ws> {
                 TargetResult::Include(include)
             }),
             Target::Xref(written) => self.resolve_xref_readings(&file, line, written, readings),
+            Target::Diagram(written) => self.resolve_in_scopes(&file, line, readings, |scope| {
+                let folder = document_folder(workspace, scope.document());
+                TargetResult::Diagram(resolve_include(&scope.substitute(written), &folder))
+            }),
         };
         resolved
             .into_iter()
@@ -281,7 +292,7 @@ impl<'ws> CatalogCache<'ws> {
                     dir: document_folder(workspace, &file),
                     prefix: scope.substitute(typed),
                 },
-                Target::Xref(typed) => BaseDir {
+                Target::Xref(typed) | Target::Diagram(typed) => BaseDir {
                     dir: document_folder(workspace, scope.document()),
                     prefix: scope.substitute(typed),
                 },
@@ -430,7 +441,7 @@ impl<'ws> CatalogCache<'ws> {
     /// with `preview` the preview alone. The scope on a line only changes
     /// with the attribute entries and includes before it, so a file's lines
     /// between the same two of them share one walk.
-    fn reading_scopes(
+    pub(crate) fn reading_scopes(
         &self,
         file: &Path,
         line: usize,
@@ -473,7 +484,7 @@ impl TargetResult {
     pub fn into_image(self) -> Option<ImageResult> {
         match self {
             Self::Image(image) => Some(image),
-            Self::Include(_) | Self::Xref(_) => None,
+            Self::Include(_) | Self::Xref(_) | Self::Diagram(_) => None,
         }
     }
 
@@ -482,7 +493,16 @@ impl TargetResult {
     pub fn into_include(self) -> Option<IncludeResult> {
         match self {
             Self::Include(include) => Some(include),
-            Self::Image(_) | Self::Xref(_) => None,
+            Self::Image(_) | Self::Xref(_) | Self::Diagram(_) => None,
+        }
+    }
+
+    /// The result of a [`Target::Diagram`].
+    #[must_use]
+    pub fn into_diagram(self) -> Option<IncludeResult> {
+        match self {
+            Self::Diagram(diagram) => Some(diagram),
+            Self::Image(_) | Self::Include(_) | Self::Xref(_) => None,
         }
     }
 
@@ -491,7 +511,7 @@ impl TargetResult {
     pub fn into_xref(self) -> Option<Result<ResolvedXref, DiagnosticKind>> {
         match self {
             Self::Xref(xref) => Some(xref),
-            Self::Image(_) | Self::Include(_) => None,
+            Self::Image(_) | Self::Include(_) | Self::Diagram(_) => None,
         }
     }
 
@@ -500,7 +520,9 @@ impl TargetResult {
     fn is_failure(&self) -> bool {
         match self {
             Self::Image(image) => matches!(image.outcome, ImageOutcome::Missing { .. }),
-            Self::Include(include) => !include.exists && !include.is_remote(),
+            Self::Include(include) | Self::Diagram(include) => {
+                !include.exists && !include.is_remote()
+            }
             Self::Xref(xref) => xref.is_err(),
         }
     }

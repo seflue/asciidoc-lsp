@@ -8,6 +8,7 @@ mod present;
 mod preview;
 mod preview_converter;
 mod preview_target;
+mod render_errors;
 mod semantic_tokens;
 mod symbols;
 #[cfg(test)]
@@ -138,6 +139,10 @@ struct ServerState {
     /// newer edit, or a recomputation in between, makes it redundant. Read
     /// and written under the `workspace` lock.
     diagnostics_generation: AtomicU64,
+    /// The diagrams the preview failed to render in its last run, by file;
+    /// published with the diagnostics of the file until the next run or the
+    /// end of the preview.
+    render_errors: Mutex<HashMap<PathBuf, Vec<render_errors::RenderDiagnostic>>>,
     preview: PreviewState,
     /// The task that installs the scanned workspace, for tests to await.
     #[cfg(test)]
@@ -230,6 +235,7 @@ impl AsciiDocLsp {
             pending_changes: Mutex::new(None),
             workspace_ready: tokio::sync::watch::Sender::new(true),
             diagnostics_generation: AtomicU64::new(0),
+            render_errors: Mutex::new(HashMap::new()),
             preview: PreviewState::default(),
             #[cfg(test)]
             scan: Mutex::new(None),
@@ -280,6 +286,9 @@ impl AsciiDocLsp {
         if let Some(actions) = preview.take_actions() {
             tokio::spawn(self.clone().forward_page_actions(actions));
         }
+        if let Some(reports) = preview.take_render_reports() {
+            tokio::spawn(self.clone().forward_render_reports(reports));
+        }
         *self.preview.server.lock() = Some(Arc::clone(&preview));
         Ok(preview)
     }
@@ -312,6 +321,92 @@ impl AsciiDocLsp {
                 None => {}
             }
         }
+    }
+
+    /// Show the diagrams each run of the preview failed to render as
+    /// diagnostics on their blocks. The last run's set replaces the one
+    /// before; when the preview ends, the set is cleared.
+    async fn forward_render_reports(
+        self,
+        mut reports: tokio::sync::mpsc::UnboundedReceiver<preview::RenderReport>,
+    ) {
+        while let Some(report) = reports.recv().await {
+            let placed = {
+                let guard = self.workspace.lock();
+                render_errors::place(&report.document, &report.errors, guard.as_ref())
+            };
+            self.set_render_errors(placed).await;
+        }
+        self.set_render_errors(Vec::new()).await;
+    }
+
+    /// Make `placed` the render errors on show, and publish the files whose
+    /// set changed.
+    async fn set_render_errors(&self, placed: Vec<render_errors::RenderDiagnostic>) {
+        let mut next: HashMap<PathBuf, Vec<render_errors::RenderDiagnostic>> = HashMap::new();
+        for diagnostic in placed {
+            next.entry(diagnostic.file.clone())
+                .or_default()
+                .push(diagnostic);
+        }
+        let changed: Vec<PathBuf> = {
+            let mut current = self.render_errors.lock();
+            let previous = std::mem::replace(&mut *current, next);
+            let mut files: Vec<PathBuf> = previous
+                .keys()
+                .chain(current.keys())
+                .filter(|file| previous.get(*file) != current.get(*file))
+                .cloned()
+                .collect();
+            files.sort();
+            files.dedup();
+            files
+        };
+        if changed.is_empty() {
+            return;
+        }
+        let published = self.published.lock().await;
+        for path in changed {
+            let Some(uri) = symbols::path_to_uri(&path) else {
+                continue;
+            };
+            let content = self.content_of(&uri, &path);
+            let mut lsp_diags = published
+                .diagnostics
+                .get(&path)
+                .map_or_else(Vec::new, |core| {
+                    diagnostics_convert::convert_diagnostics(core, &content)
+                });
+            lsp_diags.extend(self.render_diagnostics_of(&path, &content));
+            #[cfg(test)]
+            self.publications
+                .lock()
+                .push((uri.clone(), lsp_diags.clone()));
+            self.client.publish_diagnostics(uri, lsp_diags, None).await;
+        }
+    }
+
+    /// The text of `path`: the open buffer, else the file on disk.
+    fn content_of(&self, uri: &Uri, path: &Path) -> String {
+        self.documents.lock().get(uri).map_or_else(
+            || asciidoc_core::source_text::read_adoc_file(path).unwrap_or_default(),
+            |state| (*state.content).clone(),
+        )
+    }
+
+    /// The render errors on show in `path`, as diagnostics against `content`.
+    fn render_diagnostics_of(&self, path: &Path, content: &str) -> Vec<Diagnostic> {
+        self.render_errors
+            .lock()
+            .get(path)
+            .map_or_else(Vec::new, |errors| {
+                errors
+                    .iter()
+                    .map(|error| {
+                        diagnostics_convert::render_diagnostic(error.line, &error.message, content)
+                    })
+                    .collect()
+            })
     }
 
     /// The texts of the open buffers by canonical path.
@@ -765,14 +860,25 @@ impl AsciiDocLsp {
                         || asciidoc_core::source_text::read_adoc_file(path).unwrap_or_default(),
                         |s| (*s.content).clone(),
                     );
-                    let lsp_diags = diagnostics_convert::convert_diagnostics(file_diags, &content);
+                    let mut lsp_diags =
+                        diagnostics_convert::convert_diagnostics(file_diags, &content);
+                    lsp_diags.extend(self.render_diagnostics_of(path, &content));
                     Some((uri, lsp_diags))
                 })
-                .chain(
-                    cleared
-                        .iter()
-                        .filter_map(|path| Some((symbols::path_to_uri(path)?, Vec::new()))),
-                )
+                .chain(cleared.iter().filter_map(|path| {
+                    let uri = symbols::path_to_uri(path)?;
+                    // What the preview failed to render stays.
+                    let lsp_diags = if self.render_errors.lock().contains_key(path) {
+                        let content: String = docs.get(&uri).map_or_else(
+                            || asciidoc_core::source_text::read_adoc_file(path).unwrap_or_default(),
+                            |s| (*s.content).clone(),
+                        );
+                        self.render_diagnostics_of(path, &content)
+                    } else {
+                        Vec::new()
+                    };
+                    Some((uri, lsp_diags))
+                }))
                 .collect()
         };
 
@@ -6810,5 +6916,183 @@ mod tests {
             seen.contains(&format!(r#""file":"{}""#, lonely.display())),
             "{seen}"
         );
+    }
+    // --- Render errors of the preview as diagnostics ---
+
+    /// Convert fixture document `name` of `root` in the preview of `server`.
+    fn request_preview(preview: &preview::Preview, root: &Path, name: &str) {
+        let file = root.join(name);
+        preview.request_convert(preview_converter::ConvertRequest {
+            text: fs::read_to_string(&file).unwrap(),
+            file,
+            attributes: Vec::new(),
+            overlay: Vec::new(),
+            toc: None,
+        });
+    }
+
+    /// Wait until the latest publication for `uri` satisfies `wanted`;
+    /// returns it. Fails after a minute.
+    async fn publication_until(
+        server: &AsciiDocLsp,
+        uri: &Uri,
+        wanted: impl Fn(&[Diagnostic]) -> bool,
+    ) -> Vec<Diagnostic> {
+        for _ in 0..600 {
+            if let Some(last) = publications_for(server, uri).pop() {
+                if wanted(&last) {
+                    return last;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        panic!(
+            "no publication for {uri:?} as wanted: {:?}",
+            publications_for(server, uri)
+        );
+    }
+
+    fn is_render_error(diagnostic: &Diagnostic) -> bool {
+        diagnostic.source.as_deref() == Some("asciidoctor-diagram")
+    }
+
+    #[tokio::test]
+    async fn test_a_failing_diagram_is_a_diagnostic_until_the_next_run_succeeds() {
+        if !crate::test_support::gem_available("asciidoctor-diagram") {
+            return;
+        }
+        let tmp = crate::test_support::fixture_copy("diagram_blocks");
+        let root = tmp.path().canonicalize().unwrap();
+        let (service, _socket) = initialized_server(&root).await;
+        let server = service.inner();
+        let preview = server.ensure_preview().await.unwrap();
+        let failing = file_uri(&root.join("failing.adoc"));
+
+        request_preview(&preview, &root, "failing.adoc");
+        let shown = publication_until(server, &failing, |diagnostics| {
+            diagnostics.iter().any(is_render_error)
+        })
+        .await;
+        let error = shown.iter().find(|d| is_render_error(d)).unwrap();
+        assert_eq!(
+            error.severity,
+            Some(tower_lsp_server::ls_types::DiagnosticSeverity::ERROR)
+        );
+        // The block starts on line 4 of the file.
+        assert_eq!(error.range.start.line, 3);
+        assert!(
+            error.message.contains("fake-d2 refuses this source"),
+            "{error:?}"
+        );
+
+        // A run that renders everything clears it.
+        request_preview(&preview, &root, "image.adoc");
+        publication_until(server, &failing, |diagnostics| {
+            !diagnostics.iter().any(is_render_error)
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_a_failing_diagram_in_an_included_file_is_a_diagnostic_in_that_file() {
+        if !crate::test_support::gem_available("asciidoctor-diagram") {
+            return;
+        }
+        let tmp = crate::test_support::fixture_copy("diagram_blocks");
+        let root = tmp.path().canonicalize().unwrap();
+        let (service, _socket) = initialized_server(&root).await;
+        let server = service.inner();
+        let preview = server.ensure_preview().await.unwrap();
+        let section = file_uri(&root.join("sections/failing.adoc"));
+
+        request_preview(&preview, &root, "failing_included.adoc");
+        let shown = publication_until(server, &section, |diagnostics| {
+            diagnostics.iter().any(is_render_error)
+        })
+        .await;
+        let error = shown.iter().find(|d| is_render_error(d)).unwrap();
+        assert_eq!(error.range.start.line, 0);
+        assert!(
+            publications_for(server, &file_uri(&root.join("failing_included.adoc")))
+                .iter()
+                .flatten()
+                .all(|d| !is_render_error(d))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_a_render_error_goes_when_the_preview_stops() {
+        if !crate::test_support::gem_available("asciidoctor-diagram") {
+            return;
+        }
+        let tmp = crate::test_support::fixture_copy("diagram_blocks");
+        let root = tmp.path().canonicalize().unwrap();
+        let (service, _socket) = initialized_server(&root).await;
+        let server = service.inner();
+        let preview = server.ensure_preview().await.unwrap();
+        let failing = file_uri(&root.join("failing.adoc"));
+        request_preview(&preview, &root, "failing.adoc");
+        publication_until(server, &failing, |diagnostics| {
+            diagnostics.iter().any(is_render_error)
+        })
+        .await;
+
+        *server.preview.server.lock() = None;
+        drop(preview);
+        publication_until(server, &failing, |diagnostics| {
+            !diagnostics.iter().any(is_render_error)
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_a_render_error_keeps_the_other_diagnostics_of_the_file() {
+        if !crate::test_support::gem_available("asciidoctor-diagram") {
+            return;
+        }
+        let tmp = crate::test_support::fixture_copy("diagram_blocks");
+        let root = tmp.path().canonicalize().unwrap();
+        let path = root.join("failing.adoc");
+        fs::write(
+            &path,
+            format!("{}\nSee <<nowhere>>.\n", fs::read_to_string(&path).unwrap()),
+        )
+        .unwrap();
+        let (service, _socket) = initialized_server(&root).await;
+        let server = service.inner();
+        let preview = server.ensure_preview().await.unwrap();
+        let uri = file_uri(&path);
+        request_preview(&preview, &root, "failing.adoc");
+        let shown = publication_until(server, &uri, |diagnostics| {
+            diagnostics.iter().any(is_render_error)
+        })
+        .await;
+        assert!(
+            shown.iter().any(|d| d.message.contains("nowhere")),
+            "{shown:?}"
+        );
+    }
+    #[tokio::test]
+    async fn test_the_errors_of_a_failed_run_replace_those_of_the_failed_run_before() {
+        if !crate::test_support::gem_available("asciidoctor-diagram") {
+            return;
+        }
+        let tmp = crate::test_support::fixture_copy("diagram_blocks");
+        let root = tmp.path().canonicalize().unwrap();
+        let (service, _socket) = initialized_server(&root).await;
+        let server = service.inner();
+        let preview = server.ensure_preview().await.unwrap();
+        let (first, second) = (
+            file_uri(&root.join("failing.adoc")),
+            file_uri(&root.join("failing_macro.adoc")),
+        );
+
+        request_preview(&preview, &root, "failing.adoc");
+        publication_until(server, &first, |d| d.iter().any(is_render_error)).await;
+
+        // The second run fails too, in another document: only its error stays.
+        request_preview(&preview, &root, "failing_macro.adoc");
+        publication_until(server, &second, |d| d.iter().any(is_render_error)).await;
+        publication_until(server, &first, |d| !d.iter().any(is_render_error)).await;
     }
 }

@@ -31,6 +31,8 @@ pub(crate) fn convert_one(diag: &CoreDiagnostic, content: &str) -> ls_types::Dia
         | DiagnosticKind::PdfThemeEntryNotFound { .. }
         | DiagnosticKind::PdfThemeYamlExtension { .. }
         | DiagnosticKind::UnknownPdfTheme { .. }
+        | DiagnosticKind::DiagramProgramMissing { .. }
+        | DiagnosticKind::DiagramProgramNotExecutable { .. }
         | DiagnosticKind::LevelZeroSectionOutsideBook { .. } => ls_types::DiagnosticSeverity::ERROR,
         DiagnosticKind::BrokenXref { .. }
         | DiagnosticKind::DuplicateAnchor { .. }
@@ -40,6 +42,7 @@ pub(crate) fn convert_one(diag: &CoreDiagnostic, content: &str) -> ls_types::Dia
         | DiagnosticKind::SectionOutOfSequence { .. }
         | DiagnosticKind::UnterminatedBlock { .. }
         | DiagnosticKind::ImageNotFound { .. }
+        | DiagnosticKind::DiagramToolNotOnPath { .. }
         | DiagnosticKind::UnanchoredPdfPath { .. } => ls_types::DiagnosticSeverity::WARNING,
         DiagnosticKind::OptionalIncludeNotFound { .. } => ls_types::DiagnosticSeverity::INFORMATION,
         DiagnosticKind::UndefinedConditionalAttr { .. } => ls_types::DiagnosticSeverity::HINT,
@@ -51,6 +54,27 @@ pub(crate) fn convert_one(diag: &CoreDiagnostic, content: &str) -> ls_types::Dia
         None,
         Some("asciidoc-lsp".into()),
         diag.kind.to_string(),
+        None,
+        None,
+    )
+}
+
+/// A diagram that failed to render in the preview, on the line of its block
+/// (1-based `line` of `content`).
+pub(crate) fn render_diagnostic(line: usize, message: &str, content: &str) -> ls_types::Diagnostic {
+    let line_text = content
+        .lines()
+        .nth(line.saturating_sub(1))
+        .unwrap_or_default();
+    ls_types::Diagnostic::new(
+        ls_types::Range {
+            start: positions::to_lsp_position(line, 0, content),
+            end: positions::to_lsp_position(line, line_text.len(), content),
+        },
+        Some(ls_types::DiagnosticSeverity::ERROR),
+        None,
+        Some("asciidoctor-diagram".into()),
+        message.to_owned(),
         None,
         None,
     )
@@ -567,5 +591,59 @@ mod tests {
             })
             .collect();
         assert_eq!(ranges, vec![(3, 2, 3, 15), (3, 18, 4, 6)]);
+    }
+    #[test]
+    fn test_convert_diagram_program_problems_are_errors_and_a_missing_tool_a_warning() {
+        let diagnostic = |kind| CoreDiagnostic {
+            file: PathBuf::from("/test.adoc"),
+            line: 1,
+            span: None,
+            kind,
+        };
+        let diags = vec![
+            diagnostic(DiagnosticKind::DiagramProgramMissing {
+                attribute: "d2".into(),
+                path: PathBuf::from("/x/d2wrap"),
+                fallback: "d2".into(),
+                documents: vec![],
+            }),
+            diagnostic(DiagnosticKind::DiagramProgramNotExecutable {
+                attribute: "d2".into(),
+                path: PathBuf::from("/x/d2wrap"),
+                fallback: "d2".into(),
+                documents: vec![],
+            }),
+            diagnostic(DiagnosticKind::DiagramToolNotOnPath {
+                diagram: "d2".into(),
+                program: "d2".into(),
+            }),
+        ];
+
+        let result = convert_diagnostics(&diags, ":d2: /x/d2wrap\n");
+
+        let severities: Vec<_> = result.iter().map(|d| d.severity).collect();
+        assert_eq!(
+            severities,
+            [
+                Some(ls_types::DiagnosticSeverity::ERROR),
+                Some(ls_types::DiagnosticSeverity::ERROR),
+                Some(ls_types::DiagnosticSeverity::WARNING),
+            ]
+        );
+    }
+    #[test]
+    fn test_render_diagnostic_covers_the_line_of_the_block() {
+        let content = "= Deck\n\n[d2,login]\n----\n";
+
+        let diagnostic = render_diagnostic(3, "Failed to generate image: boom", content);
+
+        assert_eq!(
+            diagnostic.severity,
+            Some(ls_types::DiagnosticSeverity::ERROR)
+        );
+        assert_eq!(diagnostic.source.as_deref(), Some("asciidoctor-diagram"));
+        assert_eq!(diagnostic.message, "Failed to generate image: boom");
+        assert_eq!(diagnostic.range.start, ls_types::Position::new(2, 0));
+        assert_eq!(diagnostic.range.end, ls_types::Position::new(2, 10));
     }
 }

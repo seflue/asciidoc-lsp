@@ -2,6 +2,8 @@ pub mod anchor_scope;
 pub mod attributes;
 pub mod builtin_attributes;
 pub mod diagnostics;
+pub mod diagram_tools;
+pub mod diagram_types;
 pub mod error;
 pub mod extractors;
 pub mod graph;
