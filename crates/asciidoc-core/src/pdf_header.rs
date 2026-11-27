@@ -33,14 +33,32 @@ use crate::types::{
 };
 use crate::workspace::Workspace;
 
-/// Attributes an Asciidoctor PDF build defines. The converter sets
-/// `basebackend` to `html` (`converter.rb:135`), so `basebackend-html` holds
-/// and `basebackend-pdf` does not.
-const PDF_BACKEND_ATTRIBUTES: &[&str] =
-    &["backend", "backend-pdf", "basebackend", "basebackend-html"];
+/// The build a header is read for: the attributes its converter defines and
+/// those it leaves unset, however the build is called. They decide
+/// `ifdef::backend-pdf[]` and the like.
+pub(crate) struct Backend {
+    defined: &'static [&'static str],
+    unset: &'static [&'static str],
+}
 
-/// Attributes the PDF build leaves unset, however the build is called.
-const PDF_UNSET_ATTRIBUTES: &[&str] = &["basebackend-pdf"];
+/// Asciidoctor PDF. The converter sets `basebackend` to `html`
+/// (`converter.rb:135`), so `basebackend-html` holds and `basebackend-pdf`
+/// does not.
+pub(crate) const PDF: Backend = Backend {
+    defined: &["backend", "backend-pdf", "basebackend", "basebackend-html"],
+    unset: &["basebackend-pdf"],
+};
+
+/// Asciidoctor reveal.js. Its converter's base backend is `html` as well.
+pub(crate) const REVEALJS: Backend = Backend {
+    defined: &[
+        "backend",
+        "backend-revealjs",
+        "basebackend",
+        "basebackend-html",
+    ],
+    unset: &["basebackend-pdf"],
+};
 
 /// An attribute entry of the header: where it stands and its value with the
 /// references substituted.
@@ -74,8 +92,14 @@ pub(crate) struct PdfHeader {
 }
 
 impl PdfHeader {
-    /// Read the header of the top-level document `root`.
+    /// Read the header of the top-level document `root` for a PDF build.
     pub(crate) fn read(workspace: &Workspace, root: &Path) -> Self {
+        Self::read_for(workspace, root, &PDF)
+    }
+
+    /// Read the header of the top-level document `root` for the build
+    /// `backend`.
+    pub(crate) fn read_for(workspace: &Workspace, root: &Path, backend: &Backend) -> Self {
         let docdir = workspace
             .attributes()
             .resolve(root, DOCDIR)
@@ -84,6 +108,7 @@ impl PdfHeader {
         let mut walk = HeaderWalk {
             workspace,
             root,
+            backend,
             docdir,
             current: HashMap::new(),
             branches: BlockStack::new(),
@@ -109,6 +134,15 @@ impl PdfHeader {
         } else {
             self.current.get(name)
         }
+    }
+
+    /// Whether the header sets an attribute whose name starts with `prefix`
+    /// (lower case) with certainty. An entry before an unreadable include
+    /// still counts: the reader saw it set.
+    pub(crate) fn sets_prefix(&self, prefix: &str) -> bool {
+        self.current
+            .iter()
+            .any(|(name, value)| name.starts_with(prefix) && matches!(value, HeaderValue::Set(_)))
     }
 }
 
@@ -200,6 +234,7 @@ impl Tri {
 struct HeaderWalk<'w> {
     workspace: &'w Workspace,
     root: &'w Path,
+    backend: &'w Backend,
     docdir: String,
     current: HashMap<String, HeaderValue>,
     /// The open conditional blocks, each as it applies with the ones around
@@ -366,15 +401,15 @@ impl HeaderWalk<'_> {
     }
 
     /// Whether `name` is defined where the reader stands. An attribute no
-    /// entry, configuration or PDF build defines may still come from the
+    /// entry, configuration or the build defines may still come from the
     /// build (`-a name`), so it is not known to be unset.
     fn defined(&self, name: &str) -> Tri {
         match self.current.get(name) {
             Some(HeaderValue::Set(_)) => Tri::Yes,
             Some(HeaderValue::Unset) => Tri::No,
             Some(HeaderValue::Uncertain) => Tri::Unknown,
-            None if PDF_BACKEND_ATTRIBUTES.contains(&name) => Tri::Yes,
-            None if PDF_UNSET_ATTRIBUTES.contains(&name) => Tri::No,
+            None if self.backend.defined.contains(&name) => Tri::Yes,
+            None if self.backend.unset.contains(&name) => Tri::No,
             None => match self.workspace.attributes().preset(self.root, name) {
                 Some((AttributeLayer::Config, _)) => Tri::Yes,
                 // The other builtins exist in the editor only.

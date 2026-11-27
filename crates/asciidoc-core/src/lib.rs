@@ -14,6 +14,7 @@ pub mod preprocessor;
 pub mod quick_fix;
 mod reading;
 pub mod references;
+pub mod revealjs;
 mod section_levels;
 pub mod source_text;
 pub mod substituted_refs;

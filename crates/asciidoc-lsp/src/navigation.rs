@@ -470,8 +470,64 @@ fn pdf_paths_display(name: &str, paths: &[PdfPath]) -> String {
 ///   resolved absolute path
 /// - `Xref`/`ShorthandXref`: section title + file, or `✗ Target not found`
 /// - `Anchor`: what an xref to its ID shows from there
+/// - a role, an option or a slide attribute name in a block attribute line
+///   of a reveal.js deck: its description
 /// - `Include`: resolved path + file info
 pub fn resolve_hover(
+    content: &str,
+    pos: Position,
+    doc_path: &Path,
+    workspace: Option<&Workspace>,
+) -> Option<String> {
+    resolve_node_hover(content, pos, doc_path, workspace)
+        .or_else(|| revealjs_block_hover(content, pos, doc_path, workspace?))
+}
+
+/// Hover on a role (`.notes`), an option (`%step`) or the name of a slide
+/// attribute (`background-color=`) in a block attribute line of a file that
+/// belongs to a deck. The line is read by its own syntax: the shorthands
+/// belong to the first slot, a named attribute is a name that an `=`
+/// follows, and a quoted or assigned value is no token.
+fn revealjs_block_hover(
+    content: &str,
+    pos: Position,
+    doc_path: &Path,
+    workspace: &Workspace,
+) -> Option<String> {
+    use asciidoc_core::revealjs;
+
+    let line = content.lines().nth(pos.line as usize)?;
+    let attrs = line.strip_prefix('[').filter(|a| !a.starts_with('['))?;
+    let (_, cursor) = positions::from_lsp_position(pos, content);
+    let cursor = cursor.checked_sub(1)?.min(attrs.len());
+    let is_name = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
+    let start = attrs[..cursor].trim_end_matches(is_name).len();
+    let end = cursor
+        + attrs[cursor..]
+            .find(|c: char| !is_name(c))
+            .unwrap_or(attrs.len() - cursor);
+    let token = &attrs[start..end];
+    let before = &attrs[..start];
+    if token.is_empty() || before.matches('"').count() % 2 == 1 {
+        return None;
+    }
+    let first_slot = !before.contains(',');
+    let entry_and_mark = match before.chars().next_back() {
+        Some('.') if first_slot && !before.contains('=') => revealjs::role(token).map(|e| (e, ".")),
+        Some('%') if first_slot && !before.contains('=') => {
+            revealjs::option(token).map(|e| (e, "%"))
+        }
+        None | Some(',' | ' ') if attrs[end..].starts_with('=') => {
+            revealjs::slide_attribute(token).map(|e| (e, ""))
+        }
+        _ => None,
+    };
+    let (entry, mark) = entry_and_mark?;
+    revealjs::is_in_deck(workspace, doc_path)
+        .then(|| format!("{mark}{token}\n\n{}", revealjs::describe(entry)))
+}
+
+fn resolve_node_hover(
     content: &str,
     pos: Position,
     doc_path: &Path,
@@ -722,19 +778,11 @@ fn per_document_hover(mut texts: Vec<(String, String)>) -> String {
         .join("\n\n")
 }
 
-/// Description and choice values of a built-in document attribute.
+/// Description and choice values of a built-in document attribute, or
+/// description, default and values of one of the reveal.js converter.
 fn catalog_attribute_doc(name: &str) -> Option<String> {
-    let attribute = asciidoc_core::builtin_attributes::builtin_attribute(name)?;
-    let values = attribute.choices();
-    if values.is_empty() {
-        Some(attribute.description.to_string())
-    } else {
-        Some(format!(
-            "{}\n\nValues: {}",
-            attribute.description,
-            values.join(", ")
-        ))
-    }
+    asciidoc_core::revealjs::catalog_document_attribute(name)
+        .map(|attribute| asciidoc_core::revealjs::describe(&attribute))
 }
 
 /// An attribute entry as written: `:name: raw`, `:name:` for an empty value,
@@ -5779,6 +5827,119 @@ For details see xref:05_building_block_view.adoc#building-blocks[see Building Bl
     ) {
         let content = format!("= M\n{entry}\n");
         assert_eq!(hover_at(&content, 1, 1).unwrap(), expected);
+    }
+
+    #[test]
+    fn test_hover_revealjs_attribute_shows_description_default_and_values() {
+        assert_eq!(
+            hover_at("= M\n:revealjs_transition: zoom\n", 1, 1).unwrap(),
+            ":revealjs_transition: zoom\n\nTransition between slides\n\n\
+             Default: slide\n\nValues: none, fade, slide, convex, concave, zoom"
+        );
+    }
+
+    #[test]
+    fn test_hover_revealjs_attribute_without_values_shows_description_and_default() {
+        assert_eq!(
+            hover_at("= M\n:revealjs_width: 1280\n", 1, 1).unwrap(),
+            ":revealjs_width: 1280\n\nWidth of the slide area in pixels\n\nDefault: 960"
+        );
+    }
+
+    #[test]
+    fn test_hover_converter_setup_attribute_shows_its_description() {
+        assert_eq!(
+            hover_at("= M\n:revealjsdir: ../reveal.js\n", 1, 1).unwrap(),
+            ":revealjsdir: ../reveal.js\n\n\
+             Location of the reveal.js distribution, a relative path or a URL\n\n\
+             Default: reveal.js"
+        );
+    }
+
+    const DECK_HEADER: &str = "= D\n:revealjs_theme: white\n\n";
+
+    fn deck_hover(line: &str, character: u32) -> Option<String> {
+        hover_at(
+            &format!("{DECK_HEADER}== One\n{line}\ntext\n"),
+            4,
+            character,
+        )
+    }
+
+    #[test]
+    fn test_hover_notes_role_explains_it() {
+        assert_eq!(
+            deck_hover("[.notes]", 3).unwrap(),
+            ".notes\n\nSpeaker notes: the block is not shown on the slide"
+        );
+    }
+
+    #[test]
+    fn test_hover_step_option_and_step_role_are_told_apart() {
+        assert_eq!(
+            deck_hover("[%step]", 3).unwrap(),
+            "%step\n\nReveal the block step by step; not supported on description lists"
+        );
+        assert_eq!(
+            deck_hover("[.step]", 3).unwrap(),
+            ".step\n\nReveal the block or inline text step by step (a fragment)"
+        );
+    }
+
+    #[test]
+    fn test_hover_on_a_later_role_and_on_the_edges_of_a_token() {
+        let text =
+            ".r-fit-text\n\nMake the text as large as possible without overflowing the slide";
+        assert_eq!(deck_hover("[quote.notes.r-fit-text]", 14).unwrap(), text);
+        assert_eq!(deck_hover("[.r-fit-text]", 2).unwrap(), text);
+        assert_eq!(deck_hover("[.r-fit-text]", 12).unwrap(), text);
+    }
+
+    #[test]
+    fn test_hover_slide_attribute_name_explains_it() {
+        assert_eq!(
+            deck_hover("[.notes,state=intro]", 10).unwrap(),
+            "state\n\nClass that reveal.js sets on the viewport while the slide shows"
+        );
+        assert!(deck_hover("[background-color=red]", 4)
+            .unwrap()
+            .starts_with("background-color\n\nBackground color of the slide"));
+    }
+
+    #[test]
+    fn test_hover_gives_nothing_for_values_and_unknown_names() {
+        assert!(deck_hover("[.notes,state=intro]", 17).is_none());
+        assert!(deck_hover("[title=\"a, b.notes\"]", 15).is_none());
+        assert!(deck_hover("[.cards]", 3).is_none());
+        assert!(deck_hover("[quote,state]", 9).is_none());
+        assert!(deck_hover("[.notes]", 0).is_none());
+    }
+
+    #[test]
+    fn test_hover_slide_roles_are_silent_in_a_plain_document() {
+        let content = "= P\n:toc: left\n\n== One\n[.notes]\ntext\n";
+        assert!(hover_at(content, 4, 3).is_none());
+    }
+
+    #[test]
+    fn test_hover_role_in_a_section_file_of_a_deck() {
+        let (_tmp, ws, paths) = scanned(&[
+            (
+                "deck.adoc",
+                "= Deck\n:revealjs_theme: white\n\ninclude::one.adoc[]\n",
+            ),
+            ("one.adoc", "== One\n[%conceal]\n"),
+        ]);
+        let hover = resolve_hover(
+            "== One\n[%conceal]\n",
+            Position {
+                line: 1,
+                character: 4,
+            },
+            &paths[1],
+            Some(&ws),
+        );
+        assert!(hover.unwrap().starts_with("%conceal\n\n"));
     }
 
     #[test]

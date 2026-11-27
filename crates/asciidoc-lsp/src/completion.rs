@@ -8,9 +8,8 @@ use tower_lsp_server::ls_types::{
 };
 
 use asciidoc_core::anchor_scope::{AnchorScope, CatalogCache};
-use asciidoc_core::builtin_attributes::{
-    builtin_attribute, BuiltinAttribute, BuiltinValues, BUILTIN_ATTRIBUTES,
-};
+use asciidoc_core::builtin_attributes::{BuiltinValues, BUILTIN_ATTRIBUTES};
+use asciidoc_core::revealjs;
 use asciidoc_core::targets::{document_dir, is_same_file, BaseDir, Target};
 use asciidoc_core::types::{AnchorKind, AnchorLocation};
 use asciidoc_core::workspace::Workspace;
@@ -361,6 +360,15 @@ pub(crate) enum CompletionContext {
     BlockStyle { prefix: String, span: TargetSpan },
     /// `[source,ru` — language slot of a `source` block attribute line.
     SourceLanguage { prefix: String, span: TargetSpan },
+    /// `[.no`, `[%st`, `[source,ba` — a role, an option or the name of a
+    /// named attribute in a block attribute line. `span` covers the token
+    /// typed so far and the rest of it after the cursor, without the `.` or
+    /// `%`.
+    BlockToken {
+        kind: BlockToken,
+        prefix: String,
+        span: TargetSpan,
+    },
     /// `kbd` mid-line or at line start — inline macro prefix (no `:` typed yet)
     InlineMacroPrefix {
         prefix: String,
@@ -370,6 +378,56 @@ pub(crate) enum CompletionContext {
     },
     /// `kbd:` — inline macro completion (after known macro name + `:`)
     InlineMacro { macro_name: String },
+}
+
+/// What a token of a block attribute line is, see
+/// [`CompletionContext::BlockToken`].
+#[derive(Debug, PartialEq, Clone, Copy)]
+pub(crate) enum BlockToken {
+    /// After a `.` of the shorthand slot.
+    Role,
+    /// After a `%` of the shorthand slot.
+    Option,
+    /// The name of a named attribute, after a `,`.
+    AttributeName,
+}
+
+/// For the text after the `[` of a block attribute line: the kind of the
+/// token the cursor ends and the byte offset where it starts. This reads the
+/// syntax of the line itself: the shorthands `.role` and `%option` belong to
+/// the first slot only, a later slot has a name that an `=` follows. Inside
+/// a quoted value (an odd number of `"`) or a value there is none.
+fn block_token(attrs: &str) -> Option<(BlockToken, usize)> {
+    if attrs.matches('"').count() % 2 == 1 {
+        return None;
+    }
+    let first = attrs.split(',').next().unwrap_or(attrs);
+    let slot_start = attrs.rfind(',').map_or(0, |comma| comma + 1);
+    let slot = &attrs[slot_start..];
+    let lead = slot.len() - slot.trim_start_matches(' ').len();
+    let token_area = &attrs[slot_start + lead..];
+    if token_area.contains('=') {
+        return None;
+    }
+    if slot_start == 0 {
+        let sep = token_area.rfind(['.', '%', '#'])?;
+        let token = &token_area[sep + 1..];
+        let kind = match token_area[sep..].chars().next()? {
+            '.' => BlockToken::Role,
+            '%' => BlockToken::Option,
+            _ => return None,
+        };
+        return token
+            .chars()
+            .all(is_attribute_entry_name_char)
+            .then_some((kind, sep + 1));
+    }
+    // A name after a comma only when no positional attribute stands before
+    // it: after a style the slot is positional (`[quote,Author`).
+    (first.starts_with(['.', '%', '#']) || first.contains('='))
+        .then_some(())
+        .filter(|()| token_area.chars().all(is_attribute_entry_name_char))
+        .map(|()| (BlockToken::AttributeName, slot_start + lead))
 }
 
 /// `">>"` to append to a shorthand xref, or `""` when a `>>` already follows
@@ -428,7 +486,7 @@ fn attribute_value_target(before_cursor: &str) -> Option<(&'static str, usize)> 
     if !value.chars().all(is_attribute_value_char) {
         return None;
     }
-    let entry = builtin_attribute(name)?;
+    let entry = revealjs::catalog_document_attribute(name)?;
     (!entry.choices().is_empty()).then(|| (entry.name, before_cursor.len() - value.len()))
 }
 
@@ -823,8 +881,14 @@ pub(crate) fn detect_completion_context(content: &str, pos: Position) -> Option<
             let token_len = after_cursor
                 .find(|c: char| !is_token_char(c))
                 .unwrap_or(after_cursor.len());
+            // Only an `=` after the token matters: it is the one a named
+            // attribute written here must not repeat.
             TargetSpan {
                 end_col: pos.character + utf16_len(&after_cursor[..token_len]),
+                next: after_cursor[token_len..]
+                    .chars()
+                    .next()
+                    .filter(|c| *c == '='),
                 ..span_from(start)
             }
         };
@@ -843,6 +907,15 @@ pub(crate) fn detect_completion_context(content: &str, pos: Position) -> Option<
                     span: token_span(before_cursor.len() - lang.len(), is_lang_char),
                 });
             }
+        }
+        if let Some((kind, start)) = block_token(attrs) {
+            // `attrs` starts after the `[`.
+            let start = start + 1;
+            return Some(CompletionContext::BlockToken {
+                kind,
+                prefix: before_cursor[start..].to_string(),
+                span: token_span(start, is_attribute_entry_name_char),
+            });
         }
     }
 
@@ -1523,30 +1596,71 @@ fn resolve_admonition_completions(prefix: &str) -> Vec<CompletionItem> {
 }
 
 /// Resolve document attribute completions filtered by prefix.
+///
+/// The converter's attributes of reveal.js decks come after the built-in
+/// ones, in every document: typing the first one turns a document into a
+/// deck. Their names are read without regard to case.
 fn resolve_doc_attribute_completions(prefix: &str) -> Vec<CompletionItem> {
-    BUILTIN_ATTRIBUTES
+    let item = |name: &str, description: &str, values: BuiltinValues| CompletionItem {
+        label: name.to_string(),
+        kind: Some(CompletionItemKind::PROPERTY),
+        detail: Some(description.to_string()),
+        insert_text: Some(attribute_snippet(name, values)),
+        insert_text_format: Some(InsertTextFormat::SNIPPET),
+        ..Default::default()
+    };
+    let builtin = BUILTIN_ATTRIBUTES
         .iter()
         .filter(|e| e.name.starts_with(prefix))
-        .map(|e| CompletionItem {
-            label: e.name.to_string(),
-            kind: Some(CompletionItemKind::PROPERTY),
-            detail: Some(e.description.to_string()),
-            insert_text: Some(attribute_snippet(e)),
-            insert_text_format: Some(InsertTextFormat::SNIPPET),
-            ..Default::default()
+        .map(|e| item(e.name, e.description, e.values));
+    let reveal = revealjs::DOCUMENT_ATTRIBUTES
+        .iter()
+        .filter(|e| {
+            e.name
+                .get(..prefix.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
         })
-        .collect()
+        .map(|e| item(e.name, e.description, e.values));
+    builtin.chain(reveal).collect()
 }
 
 /// The snippet that completes `:name` to an entry line; the leading `:` is
 /// already typed.
-fn attribute_snippet(attribute: &BuiltinAttribute) -> String {
-    match attribute.values {
-        BuiltinValues::None => format!("{}:", attribute.name),
+fn attribute_snippet(name: &str, values: BuiltinValues) -> String {
+    match values {
+        BuiltinValues::None => format!("{name}:"),
         BuiltinValues::Choices(choices) => {
-            format!("{}: ${{1|{}|}}", attribute.name, choices.join(","))
+            format!("{name}: ${{1|{}|}}", choices.join(","))
         }
-        BuiltinValues::Example(example) => format!("{}: ${{1:{example}}}", attribute.name),
+        BuiltinValues::Example(example) => format!("{name}: ${{1:{example}}}"),
+    }
+}
+
+/// Whether `name` starts with `prefix`, ASCII case-insensitive.
+fn starts_with_ignore_case(name: &str, prefix: &str) -> bool {
+    name.get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+/// The item for `name` in a block attribute line: it replaces the token
+/// `span` with `new_text`.
+fn block_attribute_item(
+    name: &str,
+    detail: &str,
+    kind: CompletionItemKind,
+    span: TargetSpan,
+    new_text: String,
+) -> CompletionItem {
+    CompletionItem {
+        label: name.to_string(),
+        kind: Some(kind),
+        detail: Some(detail.to_string()),
+        filter_text: Some(name.to_string()),
+        text_edit: Some(CompletionTextEdit::Edit(TextEdit {
+            range: span.range_to(span.end_col),
+            new_text,
+        })),
+        ..Default::default()
     }
 }
 
@@ -1559,32 +1673,75 @@ fn resolve_block_attribute_completions<'a>(
     kind: CompletionItemKind,
 ) -> Vec<CompletionItem> {
     names
-        .filter(|(name, _)| {
-            name.get(..prefix.len())
-                .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
-        })
-        .map(|(name, detail)| CompletionItem {
-            label: name.to_string(),
-            kind: Some(kind),
-            detail: Some(detail.to_string()),
-            filter_text: Some(name.to_string()),
-            text_edit: Some(CompletionTextEdit::Edit(TextEdit {
-                range: span.range_to(span.end_col),
-                new_text: name.to_string(),
-            })),
-            ..Default::default()
-        })
+        .filter(|(name, _)| starts_with_ignore_case(name, prefix))
+        .map(|(name, detail)| block_attribute_item(name, detail, kind, span, name.to_string()))
         .collect()
 }
 
-/// Resolve block style completions (`[NO` → `NOTE`).
-fn resolve_block_style_completions(prefix: &str, span: TargetSpan) -> Vec<CompletionItem> {
-    resolve_block_attribute_completions(
+/// Resolve block style completions (`[NO` → `NOTE`). In a deck the slide
+/// attributes of the converter are offered too: a named attribute may stand
+/// in the first slot.
+fn resolve_block_style_completions(
+    prefix: &str,
+    span: TargetSpan,
+    in_deck: bool,
+) -> Vec<CompletionItem> {
+    let mut items = resolve_block_attribute_completions(
         BLOCK_STYLES.iter().copied(),
         prefix,
         span,
         CompletionItemKind::KEYWORD,
-    )
+    );
+    if in_deck {
+        items.extend(resolve_slide_attribute_completions(prefix, span));
+    }
+    items
+}
+
+/// The slide attributes of the converter that start with `prefix`, each
+/// replacing the token `span` with `name=`, or with `name` when an `=`
+/// already follows the token.
+fn resolve_slide_attribute_completions(prefix: &str, span: TargetSpan) -> Vec<CompletionItem> {
+    revealjs::SLIDE_ATTRIBUTES
+        .iter()
+        .filter(|entry| starts_with_ignore_case(entry.name, prefix))
+        .map(|entry| {
+            let new_text = if span.next == Some('=') {
+                entry.name.to_string()
+            } else {
+                format!("{}=", entry.name)
+            };
+            block_attribute_item(
+                entry.name,
+                entry.description,
+                CompletionItemKind::PROPERTY,
+                span,
+                new_text,
+            )
+        })
+        .collect()
+}
+
+/// Resolve a role, an option or an attribute name of a block attribute line
+/// of a deck.
+fn resolve_block_token_completions(
+    kind: BlockToken,
+    prefix: &str,
+    span: TargetSpan,
+) -> Vec<CompletionItem> {
+    let names = |table: &'static [revealjs::RevealEntry]| {
+        resolve_block_attribute_completions(
+            table.iter().map(|entry| (entry.name, entry.description)),
+            prefix,
+            span,
+            CompletionItemKind::KEYWORD,
+        )
+    };
+    match kind {
+        BlockToken::Role => names(revealjs::ROLES),
+        BlockToken::Option => names(revealjs::OPTIONS),
+        BlockToken::AttributeName => resolve_slide_attribute_completions(prefix, span),
+    }
 }
 
 /// Resolve source language completions (`[source,ru` → `rust`).
@@ -1606,7 +1763,7 @@ fn resolve_attribute_value_completions(
     prefix: &str,
     span: TargetSpan,
 ) -> Vec<CompletionItem> {
-    let Some(entry) = BUILTIN_ATTRIBUTES.iter().find(|e| e.name == name) else {
+    let Some(entry) = revealjs::catalog_document_attribute(name) else {
         return Vec::new();
     };
     entry
@@ -1794,7 +1951,15 @@ pub(crate) fn resolve_completions(
             resolve_attribute_value_completions(name, &prefix, span)
         }
         CompletionContext::BlockStyle { prefix, span } => {
-            resolve_block_style_completions(&prefix, span)
+            let in_deck = ws.is_some_and(|ws| revealjs::is_in_deck(ws, doc_path));
+            resolve_block_style_completions(&prefix, span, in_deck)
+        }
+        CompletionContext::BlockToken { kind, prefix, span } => {
+            if ws.is_some_and(|ws| revealjs::is_in_deck(ws, doc_path)) {
+                resolve_block_token_completions(kind, &prefix, span)
+            } else {
+                Vec::new()
+            }
         }
         CompletionContext::SourceLanguage { prefix, span } => {
             resolve_source_language_completions(&prefix, span)
@@ -2011,6 +2176,26 @@ mod tests {
         CompletionContext::SourceLanguage { prefix: "c+".into(), span: span(8, 10) })]
     #[case("source language wins over link macro", "[source,li", 0, 10,
         CompletionContext::SourceLanguage { prefix: "li".into(), span: span(8, 10) })]
+    #[case("role after the shorthand dot", "[.no", 0, 4,
+        CompletionContext::BlockToken { kind: BlockToken::Role, prefix: "no".into(), span: span(2, 4) })]
+    #[case("role after a bare dot", "[.", 0, 2,
+        CompletionContext::BlockToken { kind: BlockToken::Role, prefix: "".into(), span: span(2, 2) })]
+    #[case("second role after a role", "[.notes.st", 0, 10,
+        CompletionContext::BlockToken { kind: BlockToken::Role, prefix: "st".into(), span: span(8, 10) })]
+    #[case("role edit covers the rest of the token", "[.notes]", 0, 4,
+        CompletionContext::BlockToken { kind: BlockToken::Role, prefix: "no".into(), span: span_to(2, 7) })]
+    #[case("option after the shorthand percent", "[%st", 0, 4,
+        CompletionContext::BlockToken { kind: BlockToken::Option, prefix: "st".into(), span: span(2, 4) })]
+    #[case("option after a style", "[quote%st", 0, 9,
+        CompletionContext::BlockToken { kind: BlockToken::Option, prefix: "st".into(), span: span(7, 9) })]
+    #[case("role after id and style", "[quote#id.ce", 0, 12,
+        CompletionContext::BlockToken { kind: BlockToken::Role, prefix: "ce".into(), span: span(10, 12) })]
+    #[case("attribute name after a comma", "[.notes,back", 0, 12,
+        CompletionContext::BlockToken { kind: BlockToken::AttributeName, prefix: "back".into(), span: span(8, 12) })]
+    #[case("attribute name ignores blanks after the comma", "[.x, back", 0, 9,
+        CompletionContext::BlockToken { kind: BlockToken::AttributeName, prefix: "back".into(), span: span(5, 9) })]
+    #[case("attribute name after a named attribute", "[background-color=red,tr", 0, 24,
+        CompletionContext::BlockToken { kind: BlockToken::AttributeName, prefix: "tr".into(), span: span(22, 24) })]
     #[case("attribute reference in the language slot stays an attribute", "[source,{lan", 0, 12,
         CompletionContext::Attribute { prefix: "lan".into(), span: span(9, 12), closing: "}" })]
     fn test_detect_completion_some(
@@ -2072,11 +2257,13 @@ mod tests {
     #[case("bracket mid-line", "See [NO", 0, 7)]
     #[case("cursor after the closing bracket", "[NOTE]", 0, 6)]
     #[case("id shorthand has no style slot", "[#id", 0, 4)]
-    #[case("role shorthand has no style slot", "[.role", 0, 6)]
-    #[case("option shorthand has no style slot", "[%opt", 0, 5)]
     #[case("named attribute has no style slot", "[role=x", 0, 7)]
     #[case("shorthand after the style ends the style slot", "[NOTE#id", 0, 8)]
     #[case("second slot of quote is an attribution", "[quote,Au", 0, 9)]
+    #[case("a value is no token", "[link=a.x", 0, 9)]
+    #[case("a quoted value is no token", "[title=\"a, b.c", 0, 14)]
+    #[case("a value after a comma is no token", "[.notes,link=a%x", 0, 16)]
+    #[case("the second slot of a style has no shorthand", "[quote,.x", 0, 9)]
     #[case("second slot without style depends on the block", "[,ru", 0, 4)]
     #[case("style names are case-sensitive (Asciidoctor)", "[Source,ru", 0, 10)]
     #[case("third slot has no language", "[source,rust,ru", 0, 15)]
@@ -4039,6 +4226,316 @@ mod tests {
             .contains("${1|auto,left,right,preamble|}"));
     }
 
+    // --- reveal.js document attributes ---
+
+    fn doc_attribute_labels(prefix: &str) -> Vec<String> {
+        resolve_doc_attribute_completions(prefix)
+            .into_iter()
+            .map(|item| item.label)
+            .collect()
+    }
+
+    #[test]
+    fn test_revealjs_attributes_complete_by_prefix() {
+        assert_eq!(
+            doc_attribute_labels("revealjs_t"),
+            [
+                "revealjs_theme",
+                "revealjs_touch",
+                "revealjs_totaltime",
+                "revealjs_transition",
+                "revealjs_transitionspeed"
+            ]
+        );
+    }
+
+    #[test]
+    fn test_revealjs_attributes_match_without_regard_to_case() {
+        assert_eq!(
+            doc_attribute_labels("revealjs_slideN"),
+            ["revealjs_slidenumber"]
+        );
+    }
+
+    #[test]
+    fn test_revealjs_attributes_are_offered_in_a_plain_document() {
+        let ctx = detect_completion_context(":revealjs_th", Position::new(0, 12)).unwrap();
+        let items = resolve_completions(ctx, Path::new("plain.adoc"), 1, None);
+        assert_eq!(labels(&items), ["revealjs_theme"]);
+    }
+
+    #[test]
+    fn test_converter_setup_attributes_are_offered() {
+        assert_eq!(doc_attribute_labels("revealjsd"), ["revealjsdir"]);
+        assert_eq!(doc_attribute_labels("customc"), ["customcss"]);
+        assert_eq!(
+            doc_attribute_labels("title-slide-background-i"),
+            [
+                "title-slide-background-image",
+                "title-slide-background-iframe"
+            ]
+        );
+    }
+
+    #[test]
+    fn test_revealjs_attribute_snippets_follow_the_value_set() {
+        let insert_text = |name: &str| {
+            resolve_doc_attribute_completions(name)
+                .into_iter()
+                .find(|item| item.label == name)
+                .and_then(|item| item.insert_text)
+                .unwrap()
+        };
+        assert_eq!(
+            insert_text("revealjs_transition"),
+            "revealjs_transition: ${1|none,fade,slide,convex,concave,zoom|}"
+        );
+        assert_eq!(insert_text("revealjs_width"), "revealjs_width: ${1:1280}");
+        assert_eq!(
+            insert_text("revealjs_controls"),
+            "revealjs_controls: ${1|true,false|}"
+        );
+    }
+
+    #[test]
+    fn test_revealjs_theme_value_is_completed_in_a_plain_document() {
+        let items = {
+            let ctx = detect_completion_context(":revealjs_theme: ", Position::new(0, 17)).unwrap();
+            resolve_completions(ctx, Path::new("plain.adoc"), 1, None)
+        };
+        assert_eq!(labels(&items).len(), 14);
+        assert!(labels(&items).contains(&"white"));
+        assert!(labels(&items).contains(&"black-contrast"));
+    }
+
+    #[test]
+    fn test_revealjs_value_edit_replaces_the_typed_value() {
+        let doc = Path::new("plain.adoc");
+        assert_eq!(
+            accept_at_cursor(doc, None, ":revealjs_theme: wh|", "white"),
+            ":revealjs_theme: white"
+        );
+        assert_eq!(
+            accept_at_cursor(doc, None, ":revealjs_transition: ‸fa", "zoom"),
+            ":revealjs_transition: zoom"
+        );
+    }
+
+    #[test]
+    fn test_revealjs_value_name_is_read_without_regard_to_case() {
+        let ctx = detect_completion_context(":RevealJS_Theme: wh", Position::new(0, 19)).unwrap();
+        let items = resolve_completions(ctx, Path::new("plain.adoc"), 1, None);
+        assert_eq!(labels(&items), ["white", "white-contrast"]);
+    }
+
+    // --- reveal.js slide attributes, roles and options ---
+
+    /// A deck with a section file, and a plain document: the paths of
+    /// `deck.adoc`, `sections/one.adoc` and `plain.adoc`.
+    fn deck_workspace() -> (TempDir, Workspace, [PathBuf; 3]) {
+        let (dir, ws, paths) = scanned(&[
+            (
+                "deck.adoc",
+                "= Deck\n:revealjs_theme: white\n\ninclude::sections/one.adoc[]\n",
+            ),
+            ("sections/one.adoc", "== One\n"),
+            ("plain.adoc", "= Plain\n:toc: left\n\n== A\n"),
+        ]);
+        let [deck, section, plain] = <[PathBuf; 3]>::try_from(paths).unwrap();
+        (dir, ws, [deck, section, plain])
+    }
+
+    /// The labels offered at the end of `line` in `doc`.
+    fn labels_at_end(ws: &Workspace, doc: &Path, line: &str) -> Vec<String> {
+        let character = u32::try_from(line.encode_utf16().count()).unwrap();
+        let Some(ctx) = detect_completion_context(line, Position::new(0, character)) else {
+            return Vec::new();
+        };
+        resolve_completions(ctx, doc, 1, Some(ws))
+            .into_iter()
+            .map(|item| item.label)
+            .collect()
+    }
+
+    #[test]
+    fn test_notes_role_is_offered_in_a_deck() {
+        let (_dir, ws, [deck, ..]) = deck_workspace();
+        assert_eq!(labels_at_end(&ws, &deck, "[.no"), ["notes"]);
+    }
+
+    #[test]
+    fn test_notes_role_is_offered_in_a_section_file_of_a_deck() {
+        let (_dir, ws, [_, section, _]) = deck_workspace();
+        assert_eq!(labels_at_end(&ws, &section, "[.no"), ["notes"]);
+    }
+
+    #[test]
+    fn test_no_slide_role_option_or_attribute_in_a_plain_document() {
+        let (_dir, ws, [.., plain]) = deck_workspace();
+        for line in ["[.no", "[%st", "[bac", "[.notes,tran", "[.", "[%"] {
+            assert_eq!(
+                labels_at_end(&ws, &plain, line),
+                Vec::<String>::new(),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_no_slide_roles_without_a_workspace() {
+        let ctx = detect_completion_context("[.no", Position::new(0, 4)).unwrap();
+        assert!(resolve_completions(ctx, Path::new("x.adoc"), 1, None).is_empty());
+    }
+
+    #[test]
+    fn test_step_option_is_offered_in_a_deck() {
+        let (_dir, ws, [deck, ..]) = deck_workspace();
+        assert_eq!(labels_at_end(&ws, &deck, "[%st"), ["step"]);
+    }
+
+    #[test]
+    fn test_title_hiding_options_are_offered_on_sections() {
+        let (_dir, ws, [deck, ..]) = deck_workspace();
+        assert_eq!(
+            labels_at_end(&ws, &deck, "[%no"),
+            ["notitle", "nocontrols", "nofullscreen"]
+        );
+        assert_eq!(labels_at_end(&ws, &deck, "[%conc"), ["conceal"]);
+    }
+
+    #[test]
+    fn test_layout_roles_are_offered_in_a_deck() {
+        let (_dir, ws, [deck, ..]) = deck_workspace();
+        assert_eq!(
+            labels_at_end(&ws, &deck, "[.r-"),
+            [
+                "r-stack",
+                "r-hstack",
+                "r-vstack",
+                "r-fit-text",
+                "r-stretch",
+                "r-frame"
+            ]
+        );
+        assert_eq!(labels_at_end(&ws, &deck, "[.col"), ["columns", "column"]);
+        assert_eq!(labels_at_end(&ws, &deck, "[.stre"), ["stretch"]);
+    }
+
+    #[test]
+    fn test_roles_are_offered_after_other_shorthands() {
+        let (_dir, ws, [deck, ..]) = deck_workspace();
+        assert_eq!(labels_at_end(&ws, &deck, "[.notes.ste"), ["step"]);
+        assert_eq!(labels_at_end(&ws, &deck, "[quote.r-fit"), ["r-fit-text"]);
+    }
+
+    #[test]
+    fn test_slide_attributes_are_offered_in_the_first_slot_of_a_deck() {
+        let (_dir, ws, [deck, ..]) = deck_workspace();
+        let labels = labels_at_end(&ws, &deck, "[background-");
+        assert!(
+            labels.contains(&"background-color".to_string()),
+            "{labels:?}"
+        );
+        assert!(
+            labels.contains(&"background-image".to_string()),
+            "{labels:?}"
+        );
+        assert!(!labels.contains(&"transition".to_string()));
+    }
+
+    #[test]
+    fn test_slide_attributes_are_offered_after_a_comma() {
+        let (_dir, ws, [deck, ..]) = deck_workspace();
+        assert_eq!(
+            labels_at_end(&ws, &deck, "[.notes,tran"),
+            ["transition", "transition-speed"]
+        );
+        assert_eq!(
+            labels_at_end(&ws, &deck, "[background-color=red,sta"),
+            ["state"]
+        );
+    }
+
+    #[test]
+    fn test_block_styles_stay_offered_in_a_deck() {
+        let (_dir, ws, [deck, ..]) = deck_workspace();
+        assert_eq!(labels_at_end(&ws, &deck, "[NO"), ["NOTE", "normal"]);
+        assert_eq!(labels_at_end(&ws, &deck, "[source,ru"), ["ruby", "rust"]);
+    }
+
+    #[test]
+    fn test_attribute_names_are_not_offered_where_the_slot_is_positional() {
+        let (_dir, ws, [deck, ..]) = deck_workspace();
+        assert_eq!(labels_at_end(&ws, &deck, "[quote,au"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn test_accepting_a_slide_attribute_writes_the_name_and_equals() {
+        let (_dir, ws, [deck, ..]) = deck_workspace();
+        assert_eq!(
+            accept_at_cursor(&deck, Some(&ws), "[background-co|", "background-color"),
+            "[background-color="
+        );
+        assert_eq!(
+            accept_at_cursor(
+                &deck,
+                Some(&ws),
+                "[.notes,transition-s|",
+                "transition-speed"
+            ),
+            "[.notes,transition-speed="
+        );
+    }
+
+    #[test]
+    fn test_accepting_a_role_replaces_only_the_token() {
+        let (_dir, ws, [deck, ..]) = deck_workspace();
+        assert_eq!(
+            accept_at_cursor(&deck, Some(&ws), "[.no\u{2038}tes]", "notes"),
+            "[.notes]"
+        );
+        assert_eq!(
+            accept_at_cursor(&deck, Some(&ws), "[.step.r-f|,x=1]", "r-fit-text"),
+            "[.step.r-fit-text,x=1]"
+        );
+        assert_eq!(
+            accept_at_cursor(&deck, Some(&ws), "[%s|]", "step"),
+            "[%step]"
+        );
+    }
+
+    #[test]
+    fn test_accepting_a_slide_attribute_keeps_an_equals_that_follows() {
+        let (_dir, ws, [deck, ..]) = deck_workspace();
+        assert_eq!(
+            accept_at_cursor(
+                &deck,
+                Some(&ws),
+                "[transition\u{2038}=zoom]",
+                "transition-speed"
+            ),
+            "[transition-speed=zoom]"
+        );
+        assert_eq!(
+            accept_at_cursor(&deck, Some(&ws), "[.notes,trans|=zoom]", "transition"),
+            "[.notes,transition=zoom]"
+        );
+        assert_eq!(
+            accept_at_cursor(&deck, Some(&ws), "[tra|=zoom]", "transition"),
+            "[transition=zoom]"
+        );
+    }
+
+    #[test]
+    fn test_slide_attributes_are_offered_after_an_id_shorthand() {
+        let (_dir, ws, [deck, ..]) = deck_workspace();
+        assert_eq!(
+            labels_at_end(&ws, &deck, "[#agenda,tran"),
+            ["transition", "transition-speed"]
+        );
+        assert_eq!(labels_at_end(&ws, &deck, "[#agenda.notes,sta"), ["state"]);
+    }
+
     // --- Syntax Completions: InlineMacro detection ---
 
     #[test]
@@ -4412,7 +4909,7 @@ mod tests {
 
     #[test]
     fn test_block_style_prefix_case_insensitive() {
-        let items = resolve_block_style_completions("no", span(1, 3));
+        let items = resolve_block_style_completions("no", span(1, 3), false);
         let found = labels(&items);
         assert!(found.contains(&"NOTE"), "labels: {found:?}");
         assert!(found.contains(&"normal"), "labels: {found:?}");
@@ -4421,7 +4918,7 @@ mod tests {
 
     #[test]
     fn test_block_style_empty_prefix_lists_catalog() {
-        let items = resolve_block_style_completions("", span(1, 1));
+        let items = resolve_block_style_completions("", span(1, 1), false);
         assert_eq!(items.len(), BLOCK_STYLES.len());
         let mut found = labels(&items);
         found.sort_unstable();
@@ -4431,7 +4928,7 @@ mod tests {
 
     #[test]
     fn test_block_style_edit_replaces_token_only() {
-        let items = resolve_block_style_completions("NO", span_to(1, 5));
+        let items = resolve_block_style_completions("NO", span_to(1, 5), false);
         let note = items.iter().find(|i| i.label == "NOTE").unwrap();
         assert_eq!(edit(note).range, cols(1, 5));
         assert_eq!(edit(note).new_text, "NOTE");
