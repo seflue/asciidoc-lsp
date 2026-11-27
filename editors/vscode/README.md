@@ -15,6 +15,8 @@ The language status item of an AsciiDoc file shows the running server version.
 - `asciidoc-lsp.server.path`: path to the `asciidoc-lsp` binary (empty: bundled binary, then `PATH`).
 - `asciidoc-lsp.trace.server`: `off`, `messages` or `verbose`.
 
+The server reads `initializationOptions.preview.diagrams` (boolean, default `true`): whether the preview renders diagrams with asciidoctor-diagram. This extension does not set it, so diagrams render when the gem is installed; it has no UI for it.
+
 ## Commands
 
 - `AsciiDoc LSP: Restart Language Server`

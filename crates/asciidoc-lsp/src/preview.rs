@@ -266,6 +266,17 @@ struct Shared {
     /// The first generation converted after the last [`Preview::set_toc`]:
     /// reports of older conversions belong to the mode before.
     toc_since: AtomicU64,
+    /// Where the last conversion left generated images (diagrams), and the
+    /// paths below the root the document names as such. A listed path is
+    /// served from that folder, by its file name.
+    generated: Mutex<Generated>,
+}
+
+/// See [`Shared::generated`].
+#[derive(Debug, Default)]
+struct Generated {
+    dir: Option<PathBuf>,
+    listed: HashSet<String>,
 }
 
 /// What the server sent and what the page made of it, while debug is on.
@@ -348,9 +359,14 @@ impl Shared {
         match outcome.result {
             Ok(html) => {
                 let (html, images) = split_image_list(&html);
+                let (html, generated) = split_generated_list(html);
                 // Before the event: the page asks for the images as soon as
                 // it has the HTML, and may send an action right after.
                 self.set_allowed_images(&images);
+                *self.generated.lock() = Generated {
+                    dir: outcome.generated_images.clone(),
+                    listed: generated.into_iter().collect(),
+                };
                 *self.shown_files.lock() = shown_files(&outcome.file, html);
                 if outcome.generation >= self.toc_since.load(Ordering::SeqCst) {
                     *self.toc_placement.lock() =
@@ -526,6 +542,7 @@ impl Preview {
             debug: Mutex::new(DebugLog::default()),
             toc_placement: Mutex::new(None),
             toc_since: AtomicU64::new(0),
+            generated: Mutex::new(Generated::default()),
         });
         let url = format!("http://127.0.0.1:{port}/{}/", shared.token);
         let (convert, outcomes) = preview_converter::spawn(converter, debounce);
@@ -1038,6 +1055,9 @@ fn shown_files(file: &Path, html: &str) -> HashSet<PathBuf> {
 const IMAGE_LIST_OPEN: &str = r#"<script type="application/json" id="adoc-image-files">"#;
 /// What follows the image list's `</script>`: it ends the HTML.
 const IMAGE_LIST_REST: &str = "\n";
+/// Opening tag of the list of generated images, which sits right before the
+/// image list.
+const GENERATED_LIST_OPEN: &str = r#"<script type="application/json" id="adoc-generated-images">"#;
 
 /// The last `<script>` block of `html` that starts with `open`: where it
 /// starts, its JSON, and what follows its `</script>`. The converter writes
@@ -1078,6 +1098,22 @@ fn split_image_list(html: &str) -> (&str, Vec<String>) {
     (&html[..start], images)
 }
 
+/// Cut the list of generated images off the end of `html`, which no longer
+/// holds the image list: the HTML without it, and the paths it names.
+fn split_generated_list(html: &str) -> (&str, Vec<String>) {
+    let Some((start, json, rest)) = last_json_script(html, GENERATED_LIST_OPEN) else {
+        return (html, Vec::new());
+    };
+    if rest != IMAGE_LIST_REST {
+        return (html, Vec::new());
+    }
+    let images = serde_json::from_str(json).unwrap_or_else(|error| {
+        tracing::warn!(%error, "preview generated-image list is malformed; serving none");
+        Vec::new()
+    });
+    (&html[..start], images)
+}
+
 /// The canonical path of `relative` below the canonical `root`, if it names
 /// an existing path inside it. `relative` must be plain names only: no `..`,
 /// no absolute path.
@@ -1102,8 +1138,11 @@ fn canonical_inside(root: &Path, relative: &str) -> Option<PathBuf> {
 /// path is in the allowlist and itself has an image extension, so a symlink
 /// named `logo.png` that points at another kind of file is not an image.
 async fn read_workspace_file(shared: &Shared, encoded: &str) -> Option<(&'static str, Vec<u8>)> {
-    let root = shared.root.as_ref()?.clone();
     let relative = percent_decode(encoded)?;
+    if let Some(image) = read_generated_image(shared, &relative).await {
+        return Some(image);
+    }
+    let root = shared.root.as_ref()?.clone();
     let path = tokio::task::spawn_blocking(move || {
         canonical_inside(&root.canonicalize().ok()?, &relative)
     })
@@ -1113,6 +1152,31 @@ async fn read_workspace_file(shared: &Shared, encoded: &str) -> Option<(&'static
     if !shared.allowed_images.lock().contains(&path) {
         return None;
     }
+    tokio::task::spawn_blocking(move || {
+        path.metadata()
+            .ok()?
+            .is_file()
+            .then(|| std::fs::read(&path).ok())?
+    })
+    .await
+    .ok()?
+    .map(|body| (content_type, body))
+}
+
+/// The generated image the document names as `relative`, if the converter
+/// listed that exact path as generated: the file of that name in its output
+/// folder. Only listed paths count, so the folder is no route to other
+/// files, and a workspace image of the same name elsewhere is not shadowed.
+async fn read_generated_image(shared: &Shared, relative: &str) -> Option<(&'static str, Vec<u8>)> {
+    let path = {
+        let generated = shared.generated.lock();
+        if !generated.listed.contains(relative) {
+            return None;
+        }
+        let name = Path::new(relative).file_name()?;
+        generated.dir.as_ref()?.join(name)
+    };
+    let content_type = content_type_of(&path)?;
     tokio::task::spawn_blocking(move || {
         path.metadata()
             .ok()?
@@ -1210,6 +1274,40 @@ pub(crate) mod testing {
                 request.text,
                 serde_json::to_string(&images).unwrap()
             ))
+        }
+    }
+
+    /// Like [`ImageConverter`], and the run leaves generated images in `dir`.
+    /// A line `gen:<path>` of the text is an image listed as generated too,
+    /// as Ruby's postprocessor lists them.
+    pub(crate) struct DiagramConverter {
+        pub(crate) dir: PathBuf,
+    }
+
+    impl Convert for DiagramConverter {
+        async fn convert(&self, request: &ConvertRequest) -> Result<String, ConvertError> {
+            let generated: Vec<&str> = request
+                .text
+                .lines()
+                .filter_map(|line| line.strip_prefix("gen:"))
+                .collect();
+            let plain = request.text.replace("gen:", "img:");
+            let html = ImageConverter
+                .convert(&ConvertRequest {
+                    text: plain,
+                    ..request.clone()
+                })
+                .await?;
+            let list = format!(
+                "<script type=\"application/json\" id=\"adoc-generated-images\">{}</script>\n",
+                serde_json::to_string(&generated).unwrap()
+            );
+            let at = html.rfind("<script").unwrap();
+            Ok(format!("{}{list}{}", &html[..at], &html[at..]))
+        }
+
+        fn generated_images(&self, _file: &Path) -> Option<PathBuf> {
+            Some(self.dir.clone())
         }
     }
 
@@ -1392,8 +1490,8 @@ pub(crate) mod testing {
 #[cfg(test)]
 mod tests {
     use super::testing::{
-        address, get, get_bytes, post, request, start, start_with, start_with_images, Stream,
-        TocConverter,
+        address, get, get_bytes, post, request, start, start_with, start_with_images,
+        DiagramConverter, Stream, TocConverter,
     };
     use super::*;
     use crate::preview_converter::{TocInstruction, TocPosition};
@@ -1466,7 +1564,11 @@ mod tests {
     async fn show(preview: &Preview, stream: &mut Stream, images: &[&str], tag: &str) {
         let mut text = String::new();
         for image in images {
-            text.push_str(&format!("img:{image}\n"));
+            if image.starts_with("gen:") {
+                text.push_str(&format!("{image}\n"));
+            } else {
+                text.push_str(&format!("img:{image}\n"));
+            }
         }
         text.push_str(&format!("done{tag}"));
         preview.request_convert(ConvertRequest {
@@ -1477,6 +1579,110 @@ mod tests {
             toc: None,
         });
         stream.until(&format!("done{tag}</p>")).await;
+    }
+
+    #[tokio::test]
+    async fn a_generated_image_is_served_from_the_output_folder() {
+        let (_tmp, root) = image_workspace();
+        let output = tempfile::tempdir().unwrap();
+        std::fs::write(output.path().join("flow.svg"), "<svg>generated</svg>").unwrap();
+        std::fs::write(output.path().join("unlisted.svg"), "<svg>unlisted</svg>").unwrap();
+        // Same file name as a workspace image in another directory.
+        std::fs::write(output.path().join("pic.png"), "generated-pic").unwrap();
+        let preview = Preview::start(
+            DiagramConverter {
+                dir: output.path().to_owned(),
+            },
+            Duration::from_millis(10),
+            "body{}".to_owned(),
+            Some(root),
+        )
+        .await
+        .unwrap();
+        let (port, token) = address(&preview);
+        let mut stream = Stream::open(port, &token).await;
+        show(
+            &preview,
+            &mut stream,
+            &["gen:images/flow.svg", "images/pic.png"],
+            "1",
+        )
+        .await;
+        let host = format!("127.0.0.1:{port}");
+        let response = get(port, &format!("/{token}/files/images/flow.svg"), &host).await;
+        assert!(status_line(&response).contains("200"), "{response}");
+        assert!(
+            response.contains("Content-Type: image/svg+xml"),
+            "{response}"
+        );
+        assert!(response.ends_with("<svg>generated</svg>"), "{response}");
+        // The workspace image is not shadowed by a generated file of its name.
+        let response = get(port, &format!("/{token}/files/images/pic.png"), &host).await;
+        assert!(response.ends_with("PNG-bytes"), "{response}");
+        // The folder is no route to files the document does not name.
+        assert!(file_status(port, &token, "images/unlisted.svg")
+            .await
+            .contains("404"));
+    }
+
+    #[tokio::test]
+    async fn generated_images_of_different_folders_are_served_from_the_output_folder() {
+        let (_tmp, root) = image_workspace();
+        let output = tempfile::tempdir().unwrap();
+        std::fs::write(output.path().join("first.svg"), "<svg>first</svg>").unwrap();
+        std::fs::write(output.path().join("second.svg"), "<svg>second</svg>").unwrap();
+        let preview = Preview::start(
+            DiagramConverter {
+                dir: output.path().to_owned(),
+            },
+            Duration::from_millis(10),
+            "body{}".to_owned(),
+            Some(root),
+        )
+        .await
+        .unwrap();
+        let (port, token) = address(&preview);
+        let mut stream = Stream::open(port, &token).await;
+        show(
+            &preview,
+            &mut stream,
+            &["gen:one/first.svg", "gen:two/deep/second.svg"],
+            "1",
+        )
+        .await;
+        let host = format!("127.0.0.1:{port}");
+        for (path, body) in [
+            ("one/first.svg", "<svg>first</svg>"),
+            ("two/deep/second.svg", "<svg>second</svg>"),
+        ] {
+            let response = get(port, &format!("/{token}/files/{path}"), &host).await;
+            assert!(response.ends_with(body), "{path}: {response}");
+        }
+        // The same names under another folder are not the listed images.
+        assert!(file_status(port, &token, "two/first.svg")
+            .await
+            .contains("404"));
+    }
+
+    #[tokio::test]
+    async fn the_generated_image_list_does_not_reach_the_page() {
+        let (_tmp, root) = image_workspace();
+        let output = tempfile::tempdir().unwrap();
+        let preview = Preview::start(
+            DiagramConverter {
+                dir: output.path().to_owned(),
+            },
+            Duration::from_millis(10),
+            "body{}".to_owned(),
+            Some(root),
+        )
+        .await
+        .unwrap();
+        let (port, token) = address(&preview);
+        let mut stream = Stream::open(port, &token).await;
+        show(&preview, &mut stream, &["gen:images/flow.svg"], "1").await;
+        let all = stream.until("done1</p>").await;
+        assert!(!all.contains("adoc-generated-images"), "{all}");
     }
 
     async fn file_status(port: u16, token: &str, path: &str) -> String {

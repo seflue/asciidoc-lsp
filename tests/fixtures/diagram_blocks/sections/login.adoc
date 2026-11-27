@@ -1,0 +1,4 @@
+[d2,login,svg,opts=inline]
+----
+include::../diagrams/login.d2[]
+----

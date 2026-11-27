@@ -1,0 +1,11 @@
+#!/bin/bash
+# Stands in for D2 (and for a wrapper such as d2wrap): writes an SVG that
+# names itself and carries the diagram source it got on stdin. Fails when the
+# source contains FAIL. Appends to calls.log beside it when that file exists.
+out="${@: -1}"
+src="$(cat)"
+[ -f "$(dirname "$0")/calls.log" ] && echo call >> "$(dirname "$0")/calls.log"
+case "$src" in
+  *FAIL*) echo "fake-d2 refuses this source" >&2; exit 1 ;;
+esac
+printf '<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20" viewBox="0 0 40 20"><desc>fake-d2-wrapper: %s</desc><rect width="40" height="20"/></svg>\n' "$src" > "$out"

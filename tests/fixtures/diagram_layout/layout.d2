@@ -1,0 +1,24 @@
+hub: Hub
+a: A
+b: B
+c: C
+d: D
+e: E
+f: F
+hub -> a
+hub -> b
+hub -> c
+hub -> d
+a -> e
+b -> e
+c -> f
+d -> f
+e -> hub
+f -> a
+group: Group {
+  x: X
+  y: Y
+  x -> y
+}
+group.y -> hub
+c -> group.x

@@ -1,0 +1,9 @@
+= Deck
+:d2: {docdir}/fake-d2
+
+[d2,broken,svg,opts=inline]
+----
+FAIL -> half
+----
+
+after the diagram

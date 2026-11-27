@@ -121,3 +121,25 @@ jobs:
         with:
           node-version: 22
       - run: node --test crates/asciidoc-lsp/tests/js/*.test.js
+
+  preview-gems:
+    name: Preview with Asciidoctor gems
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - name: Install pinned toolchain
+        run: |
+          rustup toolchain install
+          rustup show active-toolchain
+      - uses: Swatinem/rust-cache@v2
+      # Unpinned on purpose: a release that breaks diagram rendering must
+      # fail this job.
+      - name: Install Asciidoctor and its extensions
+        run: sudo gem install asciidoctor asciidoctor-diagram asciidoctor-revealjs
+      - run: cargo test
+        env:
+          # A missing gem fails the tests that need it, not skips them.
+          ASCIIDOC_LSP_REQUIRE_ASCIIDOCTOR: "1"
+          ASCIIDOC_LSP_REQUIRE_GEMS: "1"

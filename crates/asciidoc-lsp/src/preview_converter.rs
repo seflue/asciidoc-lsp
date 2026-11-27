@@ -34,6 +34,10 @@ const ROOT_ENV: &str = "ASCIIDOC_LSP_ROOT";
 /// Ruby extension.
 const TOC_ENV: &str = "ASCIIDOC_LSP_TOC";
 
+/// Environment variable that names the folder of generated images for the
+/// Ruby extension.
+const GENERATED_ENV: &str = "ASCIIDOC_LSP_GENERATED";
+
 /// How long the worker waits for further requests before it converts.
 pub const DEBOUNCE: Duration = Duration::from_millis(300);
 
@@ -135,6 +139,8 @@ pub struct ConvertOutcome {
     /// The embedded HTML, with `data-line-N` / `data-src-K` classes and the
     /// file table in `<script id="adoc-source-files">`, or why not.
     pub result: Result<String, ConvertError>,
+    /// Where the run left generated images, see [`Convert::generated_images`].
+    pub generated_images: Option<PathBuf>,
 }
 
 impl ConvertOutcome {
@@ -153,6 +159,12 @@ pub trait Convert: Send + Sync + 'static {
         &self,
         request: &ConvertRequest,
     ) -> impl Future<Output = Result<String, ConvertError>> + Send;
+
+    /// The folder where conversions of `file` leave the images they
+    /// generate (diagrams), if they do.
+    fn generated_images(&self, _file: &Path) -> Option<PathBuf> {
+        None
+    }
 }
 
 /// Sends requests to the worker. The worker ends when the last handle is
@@ -244,6 +256,7 @@ async fn run<C: Convert>(
         }
         let outcome = ConvertOutcome {
             generation,
+            generated_images: converter.generated_images(&request.file),
             file: request.file,
             result,
         };
@@ -339,12 +352,38 @@ fn run_failed(output: &std::process::Output) -> ConvertError {
     }
 }
 
+/// The folder that diagram runs write into, owned for the life of the
+/// converter and removed on drop. Keeps generated images and the gem's cache
+/// out of the user's project.
+#[derive(Debug)]
+struct DiagramOutput {
+    dir: PathBuf,
+}
+
+impl DiagramOutput {
+    /// The folder of one top-level document.
+    fn folder_of(&self, file: &Path) -> PathBuf {
+        use std::hash::{Hash as _, Hasher as _};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        file.hash(&mut hasher);
+        self.dir.join(format!("{:016x}", hasher.finish()))
+    }
+}
+
+impl Drop for DiagramOutput {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
 /// Converts with the `asciidoctor` executable.
 #[derive(Debug)]
 pub struct AsciidoctorConverter {
     program: String,
     extension: PrivateFile,
     root: Option<PathBuf>,
+    /// Set once [`Self::enable_diagrams`] found asciidoctor-diagram.
+    diagrams: Option<DiagramOutput>,
 }
 
 impl AsciidoctorConverter {
@@ -365,6 +404,7 @@ impl AsciidoctorConverter {
             program: program.to_owned(),
             extension: PrivateFile::write("sourceline.rb", EXTENSION)?,
             root: None,
+            diagrams: None,
         })
     }
 
@@ -374,6 +414,30 @@ impl AsciidoctorConverter {
     pub fn with_root(mut self, root: PathBuf) -> Self {
         self.root = Some(root);
         self
+    }
+
+    /// Render diagrams from now on, if the asciidoctor-diagram gem loads.
+    /// Returns whether it does. `--version` returns before `-r` is
+    /// evaluated, so the probe converts an empty document instead.
+    ///
+    /// # Errors
+    /// [`ConvertError::Io`] if the output folder cannot be made.
+    pub async fn enable_diagrams(&mut self) -> Result<bool, ConvertError> {
+        let loadable = Command::new(&self.program)
+            .args(["-r", "asciidoctor-diagram", "-o", "-", "-"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .status()
+            .await
+            .is_ok_and(|status| status.success());
+        if loadable {
+            self.diagrams = Some(DiagramOutput {
+                dir: private_dir()?,
+            });
+        }
+        Ok(loadable)
     }
 
     /// Asciidoctor's default stylesheet, taken from the standalone page of an
@@ -410,12 +474,30 @@ impl AsciidoctorConverter {
         }
     }
 
-    fn command(&self, request: &ConvertRequest, overlay: Option<&Path>) -> Command {
+    fn command(
+        &self,
+        request: &ConvertRequest,
+        overlay: Option<&Path>,
+        diagram_dir: Option<&Path>,
+    ) -> Command {
         let base_dir = request.file.parent().unwrap_or(Path::new("."));
         let mut command = Command::new(&self.program);
+        command.arg("-r").arg(&self.extension.file);
+        // Hard sets: a header `:imagesoutdir:` cannot send files back into
+        // the project. Without them the gem writes below the working
+        // directory of the process.
+        if let Some(dir) = diagram_dir {
+            command
+                .args(["-r", "asciidoctor-diagram", "-a"])
+                .arg(format!("imagesoutdir={}", dir.display()))
+                .arg("-a")
+                .arg(format!(
+                    "diagram-cachedir={}",
+                    dir.join(".asciidoctor").join("diagram").display()
+                ))
+                .env(GENERATED_ENV, dir);
+        }
         command
-            .arg("-r")
-            .arg(&self.extension.file)
             .args(["-s", "-a", "showtitle@", "-B"])
             .arg(base_dir)
             .arg("-a")
@@ -465,10 +547,15 @@ impl Convert for AsciidoctorConverter {
         } else {
             Some(overlay_file(&request.overlay)?)
         };
+        let diagram_dir = self.generated_images(&request.file);
+        if let Some(dir) = &diagram_dir {
+            std::fs::create_dir_all(dir)?;
+        }
         let mut child = self
             .command(
                 request,
                 overlay.as_ref().map(|overlay| overlay.file.as_path()),
+                diagram_dir.as_deref(),
             )
             .spawn()
             .map_err(|error| self.spawn_error(error))?;
@@ -492,6 +579,10 @@ impl Convert for AsciidoctorConverter {
         }
         written?;
         String::from_utf8(output.stdout).map_err(|_| ConvertError::InvalidOutput)
+    }
+
+    fn generated_images(&self, file: &Path) -> Option<PathBuf> {
+        self.diagrams.as_ref().map(|output| output.folder_of(file))
     }
 }
 
@@ -652,7 +743,7 @@ mod tests {
         let mut request = request("= T");
         request.file = PathBuf::from("/work/guide.adoc");
         request.attributes = vec![("toc".to_owned(), "left".to_owned())];
-        let command = converter.command(&request, None);
+        let command = converter.command(&request, None, None);
         let args: Vec<String> = command
             .as_std()
             .get_args()
@@ -1407,6 +1498,417 @@ mod tests {
             })
             .await
             .unwrap()
+    }
+
+    /// Convert fixture document `name` of `dir` with diagrams enabled, or
+    /// disabled when `diagrams` is false. The root is `dir`.
+    async fn convert_diagram_doc(dir: &Path, name: &str, diagrams: bool) -> String {
+        let (html, _) = convert_diagram_doc_in(dir, name, diagrams).await;
+        html
+    }
+
+    /// Like [`convert_diagram_doc`], also returning the converter.
+    async fn convert_diagram_doc_in(
+        dir: &Path,
+        name: &str,
+        diagrams: bool,
+    ) -> (String, AsciidoctorConverter) {
+        let root = dir.canonicalize().unwrap();
+        let mut converter = AsciidoctorConverter::new().unwrap().with_root(root.clone());
+        if diagrams {
+            assert!(converter.enable_diagrams().await.unwrap());
+        }
+        let file = root.join(name);
+        let html = converter
+            .convert(&ConvertRequest {
+                text: std::fs::read_to_string(&file).unwrap(),
+                file,
+                attributes: Vec::new(),
+                overlay: Vec::new(),
+                toc: None,
+            })
+            .await
+            .unwrap();
+        (html, converter)
+    }
+
+    fn diagrams_available() -> bool {
+        crate::test_support::gem_available("asciidoctor-diagram")
+    }
+
+    /// Every path below `dir`, sorted.
+    fn tree(dir: &Path) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        let mut pending = vec![dir.to_owned()];
+        while let Some(folder) = pending.pop() {
+            for entry in std::fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    pending.push(path.clone());
+                }
+                found.push(path);
+            }
+        }
+        found.sort();
+        found
+    }
+
+    #[tokio::test]
+    async fn test_diagram_block_renders_through_the_wrapper_named_by_the_header() {
+        if !diagrams_available() {
+            return;
+        }
+        let tmp = crate::test_support::fixture_copy("diagram_blocks");
+        let html = convert_diagram_doc(tmp.path(), "inline.adoc", true).await;
+        assert!(html.contains("fake-d2-wrapper"), "{html}");
+        assert!(html.contains("inline-block-source"), "{html}");
+        // `opts=inline`: the SVG is in the page, and the role styles it.
+        assert!(html.contains("<svg"), "{html}");
+        assert!(html.contains("spotlight"), "{html}");
+        assert!(!html.contains("<img"), "{html}");
+        assert!(!html.contains("adoc-lsp-generated"), "{html}");
+    }
+
+    #[tokio::test]
+    async fn test_diagram_block_macro_renders() {
+        if !diagrams_available() {
+            return;
+        }
+        let tmp = crate::test_support::fixture_copy("diagram_blocks");
+        let html = convert_diagram_doc(tmp.path(), "macro.adoc", true).await;
+        assert!(html.contains("fake-d2-wrapper"), "{html}");
+        assert!(!html.contains("Failed to generate image"), "{html}");
+        assert!(html.contains("policy-macro-source"), "{html}");
+        assert!(!html.contains("adoc-lsp-generated"), "{html}");
+    }
+
+    #[tokio::test]
+    async fn test_include_inside_a_diagram_block_resolves_beside_the_including_file() {
+        if !diagrams_available() {
+            return;
+        }
+        let tmp = crate::test_support::fixture_copy("diagram_blocks");
+        let html = convert_diagram_doc(tmp.path(), "included.adoc", true).await;
+        assert!(html.contains("fake-d2-wrapper"), "{html}");
+        assert!(!html.contains("Failed to generate image"), "{html}");
+        assert!(html.contains("login-included-source"), "{html}");
+    }
+
+    #[tokio::test]
+    async fn test_diagram_without_inline_is_an_image_served_from_the_output_folder() {
+        if !diagrams_available() {
+            return;
+        }
+        let tmp = crate::test_support::fixture_copy("diagram_blocks");
+        let (html, converter) = convert_diagram_doc_in(tmp.path(), "image.adoc", true).await;
+        assert!(html.contains(r#"src="files/flow.svg?v="#), "{html}");
+        assert!(html.contains(r#"["flow.svg"]"#), "{html}");
+        assert!(
+            html.contains(r#"id="adoc-generated-images">["flow.svg"]"#),
+            "{html}"
+        );
+        assert!(!html.contains("adoc-lsp-generated"), "{html}");
+        let folder = converter
+            .generated_images(&tmp.path().canonicalize().unwrap().join("image.adoc"))
+            .unwrap();
+        assert!(folder.join("flow.svg").is_file());
+    }
+
+    /// A named diagram keeps its file name when its source changes, so the
+    /// `src` must change with the content: the page morphs in the new HTML
+    /// and the browser fetches an `<img>` again only for a new `src`.
+    #[tokio::test]
+    async fn test_a_named_diagram_gets_a_new_url_when_its_content_changes() {
+        if !diagrams_available() {
+            return;
+        }
+        let tmp = crate::test_support::fixture_copy("diagram_blocks");
+        let root = tmp.path().canonicalize().unwrap();
+        let mut converter = AsciidoctorConverter::new().unwrap().with_root(root.clone());
+        assert!(converter.enable_diagrams().await.unwrap());
+        let file = root.join("image.adoc");
+        let original = std::fs::read_to_string(&file).unwrap();
+        let src_for = |text: String| {
+            let request = ConvertRequest {
+                text,
+                file: file.clone(),
+                attributes: Vec::new(),
+                overlay: Vec::new(),
+                toc: None,
+            };
+            let converter = &converter;
+            async move {
+                let html = converter.convert(&request).await.unwrap();
+                let start = html.find(r#"src="files/flow.svg"#).expect(&html) + 5;
+                let end = start + html[start..].find('"').unwrap();
+                html[start..end].to_owned()
+            }
+        };
+        let first = src_for(original.clone()).await;
+        let again = src_for(original.clone()).await;
+        let changed = src_for(original.replace("done", "finished")).await;
+        assert_eq!(first, again, "same content, same URL");
+        assert_ne!(first, changed, "new content, same URL");
+    }
+
+    #[tokio::test]
+    async fn test_an_inline_diagram_macro_is_listed_like_a_block() {
+        if !diagrams_available() {
+            return;
+        }
+        let tmp = crate::test_support::fixture_copy("diagram_blocks");
+        let html = convert_diagram_doc(tmp.path(), "inline_macro.adoc", true).await;
+        assert!(html.contains(r#"src="files/block-macro.svg?v="#), "{html}");
+        assert!(html.contains(r#"src="files/inline-macro.svg?v="#), "{html}");
+        assert!(
+            html.contains(r#"id="adoc-generated-images">["block-macro.svg","inline-macro.svg"]"#),
+            "{html}"
+        );
+        assert!(!html.contains("adoc-lsp-generated"), "{html}");
+    }
+
+    #[tokio::test]
+    async fn test_diagrams_under_a_reassigned_imagesdir_are_listed_with_their_own_urls() {
+        if !diagrams_available() {
+            return;
+        }
+        let tmp = crate::test_support::fixture_copy("diagram_blocks");
+        let html = convert_diagram_doc(tmp.path(), "reassigned.adoc", true).await;
+        assert!(html.contains(r#"src="files/one/first.svg?v="#), "{html}");
+        assert!(
+            html.contains(r#"src="files/two/deep/second.svg?v="#),
+            "{html}"
+        );
+        // The real image of the same file name as a diagram is not listed.
+        assert!(html.contains(r#"src="files/two/deep/first.svg""#), "{html}");
+        assert!(
+            html.contains(r#"id="adoc-generated-images">["one/first.svg","two/deep/second.svg"]"#),
+            "{html}"
+        );
+        assert!(!html.contains("adoc-lsp-generated"), "{html}");
+    }
+
+    #[tokio::test]
+    async fn test_rendering_diagrams_writes_only_into_the_output_folder() {
+        if !diagrams_available() {
+            return;
+        }
+        let tmp = crate::test_support::fixture_copy("diagram_blocks");
+        let before = tree(tmp.path());
+        // Where a run without the redirect would write.
+        let cwd = std::env::current_dir().unwrap();
+        let strays = [cwd.join(".asciidoctor"), cwd.join("flow.svg")];
+        let stray_before: Vec<bool> = strays.iter().map(|path| path.exists()).collect();
+        for name in ["inline.adoc", "macro.adoc", "included.adoc", "image.adoc"] {
+            let (_, converter) = convert_diagram_doc_in(tmp.path(), name, true).await;
+            let folder = converter
+                .generated_images(&tmp.path().canonicalize().unwrap().join(name))
+                .unwrap();
+            assert!(
+                !tree(&folder.join(".asciidoctor/diagram")).is_empty(),
+                "{name}: no cache files in the output folder"
+            );
+            if name == "image.adoc" {
+                assert!(folder.join("flow.svg").is_file());
+            }
+        }
+        assert_eq!(tree(tmp.path()), before);
+        let stray_after: Vec<bool> = strays.iter().map(|path| path.exists()).collect();
+        assert_eq!(stray_after, stray_before);
+    }
+
+    #[tokio::test]
+    async fn test_an_unchanged_diagram_is_not_rendered_again() {
+        if !diagrams_available() {
+            return;
+        }
+        let tmp = crate::test_support::fixture_copy("diagram_blocks");
+        let calls = tmp.path().join("calls.log");
+        std::fs::write(&calls, "").unwrap();
+        let (_, converter) = convert_diagram_doc_in(tmp.path(), "image.adoc", true).await;
+        let file = tmp.path().canonicalize().unwrap().join("image.adoc");
+        let request = ConvertRequest {
+            text: std::fs::read_to_string(&file).unwrap(),
+            file,
+            attributes: Vec::new(),
+            overlay: Vec::new(),
+            toc: None,
+        };
+        converter.convert(&request).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&calls).unwrap().lines().count(), 1);
+        let changed = ConvertRequest {
+            text: request.text.replace("image-block", "other-block"),
+            ..request
+        };
+        converter.convert(&changed).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&calls).unwrap().lines().count(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_a_failing_diagram_is_a_listing_with_the_message() {
+        if !diagrams_available() {
+            return;
+        }
+        let tmp = crate::test_support::fixture_copy("diagram_blocks");
+        let html = convert_diagram_doc(tmp.path(), "failing.adoc", true).await;
+        assert!(html.contains("Failed to generate image"), "{html}");
+        assert!(html.contains("fake-d2 refuses this source"), "{html}");
+        assert!(html.contains("after the diagram"), "{html}");
+    }
+
+    #[tokio::test]
+    async fn test_a_broken_wrapper_path_falls_back_to_the_tool_on_the_path() {
+        if !diagrams_available() {
+            return;
+        }
+        let tmp = crate::test_support::fixture_copy("diagram_blocks");
+        let html = convert_diagram_doc(tmp.path(), "broken_wrapper.adoc", true).await;
+        // The gem skips a non-executable attribute value silently; whatever
+        // the tool on the PATH does, the wrapper did not run.
+        assert!(!html.contains("fake-d2-wrapper"), "{html}");
+    }
+
+    /// The SVG that the real `d2` draws from `source` with `args` placed
+    /// before the paths, or `None` when it fails (no `d2`, no TALA).
+    fn d2_render(source: &Path, args: &[&str]) -> Option<String> {
+        let out = tempfile::NamedTempFile::with_suffix(".svg").unwrap();
+        let status = std::process::Command::new("d2")
+            .args(args)
+            .arg(source)
+            .arg(out.path())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .ok()?;
+        status
+            .success()
+            .then(|| std::fs::read_to_string(out.path()).unwrap())
+    }
+
+    /// Position and size of every node box D2 drew in `html`, sorted, so two
+    /// layouts compare equal exactly when they place the boxes alike. Quote
+    /// style and attribute order do not matter: the preview writes an inline
+    /// SVG back with single quotes.
+    fn d2_boxes(html: &str) -> Vec<String> {
+        let html = html.replace('\'', "\"");
+        let mut boxes: Vec<String> = html
+            .split("<rect ")
+            .skip(1)
+            .map(|rest| &rest[..rest.find('>').unwrap_or(rest.len())])
+            .filter(|tag| tag.contains("stroke-B1"))
+            .map(|tag| {
+                ["x", "y", "width", "height"]
+                    .map(|name| {
+                        let key = format!(" {name}=\"");
+                        let tag = format!(" {tag}");
+                        tag.find(&key).map_or(String::new(), |at| {
+                            let value = &tag[at + key.len()..];
+                            value[..value.find('"').unwrap()].to_owned()
+                        })
+                    })
+                    .join(",")
+            })
+            .collect();
+        boxes.sort();
+        boxes
+    }
+
+    /// The direct TALA and dagre layouts of the layout fixture, or `None`
+    /// when this machine has no `d2` with TALA.
+    fn tala_and_dagre(dir: &Path) -> Option<(Vec<String>, Vec<String>)> {
+        let source = dir.join("layout.d2");
+        let Some(tala) = d2_render(&source, &["--layout=tala", "--tala-seeds=1"]) else {
+            eprintln!("skipped: no d2 with the TALA layout engine");
+            return None;
+        };
+        let dagre = d2_render(&source, &["--layout=dagre"]).unwrap();
+        let (tala, dagre) = (d2_boxes(&tala), d2_boxes(&dagre));
+        assert!(!tala.is_empty());
+        assert_ne!(tala, dagre, "the fixture must tell the engines apart");
+        Some((tala, dagre))
+    }
+
+    #[tokio::test]
+    async fn test_a_wrapper_named_by_the_header_sets_the_layout_engine() {
+        if !diagrams_available() {
+            return;
+        }
+        let tmp = crate::test_support::fixture_copy("diagram_layout");
+        let Some((tala, dagre)) = tala_and_dagre(tmp.path()) else {
+            return;
+        };
+        let html = convert_diagram_doc(tmp.path(), "wrapped.adoc", true).await;
+        let preview = d2_boxes(&html);
+        assert_eq!(preview, tala, "{html}");
+        assert_ne!(preview, dagre);
+    }
+
+    #[tokio::test]
+    async fn test_a_wrapper_that_is_not_executable_leaves_the_default_layout() {
+        if !diagrams_available() {
+            return;
+        }
+        let tmp = crate::test_support::fixture_copy("diagram_layout");
+        let Some((tala, _)) = tala_and_dagre(tmp.path()) else {
+            return;
+        };
+        let default = d2_boxes(&d2_render(&tmp.path().join("layout.d2"), &[]).unwrap());
+        let html = convert_diagram_doc(tmp.path(), "unwrapped.adoc", true).await;
+        let preview = d2_boxes(&html);
+        assert!(!preview.is_empty(), "{html}");
+        // The gem skips the wrapper silently and runs the `d2` on the PATH.
+        assert_eq!(preview, default, "{html}");
+        assert_ne!(preview, tala);
+    }
+
+    #[tokio::test]
+    async fn test_diagrams_stay_listings_until_enabled() {
+        if !diagrams_available() {
+            return;
+        }
+        let tmp = crate::test_support::fixture_copy("diagram_blocks");
+        let html = convert_diagram_doc(tmp.path(), "inline.adoc", false).await;
+        assert!(!html.contains("fake-d2-wrapper"), "{html}");
+        assert!(html.contains("inline-block-source"), "{html}");
+        assert!(html.contains("listingblock"), "{html}");
+    }
+
+    #[tokio::test]
+    async fn test_without_the_gem_diagrams_stay_listings_and_the_preview_works() {
+        if !asciidoctor_available() {
+            return;
+        }
+        let tmp = crate::test_support::fixture_copy("diagram_blocks");
+        // Behaves like Asciidoctor on a machine without the gem.
+        let program = tmp.path().join("asciidoctor-without-gem");
+        std::fs::write(
+            &program,
+            "#!/bin/bash\nfor arg in \"$@\"; do\n  [ \"$arg\" = asciidoctor-diagram ] && exit 1\ndone\nexec asciidoctor \"$@\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            &program,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let mut converter = AsciidoctorConverter::with_program(program.to_str().unwrap())
+            .unwrap()
+            .with_root(root.clone());
+        assert!(!converter.enable_diagrams().await.unwrap());
+        let file = root.join("inline.adoc");
+        let html = converter
+            .convert(&ConvertRequest {
+                text: std::fs::read_to_string(&file).unwrap(),
+                file,
+                attributes: Vec::new(),
+                overlay: Vec::new(),
+                toc: None,
+            })
+            .await
+            .unwrap();
+        assert!(html.contains("inline-block-source"), "{html}");
+        assert!(!html.contains("fake-d2-wrapper"), "{html}");
     }
 
     #[tokio::test]

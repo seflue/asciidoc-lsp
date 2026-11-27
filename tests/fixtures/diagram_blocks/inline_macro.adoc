@@ -1,0 +1,6 @@
+= Deck
+:d2: {docdir}/fake-d2
+
+d2::diagrams/login.d2[target=block-macro,format=svg]
+
+Inline macro: d2:diagrams/policy.d2[target=inline-macro,format=svg] end.

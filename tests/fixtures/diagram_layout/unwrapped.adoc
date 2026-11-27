@@ -1,0 +1,7 @@
+= Layout
+:d2: {docdir}/tala-wrap-not-executable
+
+[d2,layout,svg,opts=inline]
+----
+include::layout.d2[]
+----

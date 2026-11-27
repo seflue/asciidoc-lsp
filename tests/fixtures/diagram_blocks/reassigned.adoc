@@ -1,0 +1,17 @@
+= Deck
+:d2: {docdir}/fake-d2
+:imagesdir: one
+
+[d2,first,svg]
+----
+first-source -> done
+----
+
+:imagesdir: two/deep
+
+[d2,second,svg]
+----
+second-source -> done
+----
+
+image::first.svg[]

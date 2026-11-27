@@ -1,0 +1,7 @@
+= Deck
+:d2: {docdir}/no-such-wrapper
+
+[d2,login,svg,opts=inline]
+----
+broken-wrapper-source -> done
+----

@@ -174,6 +174,30 @@ struct PreviewState {
     /// The preview's TOC choice, for every conversion; set by
     /// [`PREVIEW_TOC_COMMAND`] and by the page.
     toc: Mutex<preview_converter::TocMode>,
+    /// Whether the preview renders diagrams, from the client's
+    /// `initializationOptions.preview.diagrams`; set in `initialize`.
+    diagrams: Mutex<DiagramSetting>,
+}
+
+/// The client's choice to render diagrams in the preview: on unless it says
+/// `false`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DiagramSetting(bool);
+
+impl Default for DiagramSetting {
+    fn default() -> Self {
+        Self(true)
+    }
+}
+
+impl DiagramSetting {
+    /// Read `preview.diagrams` from the client's `initializationOptions`.
+    fn from_options(options: Option<&serde_json::Value>) -> Self {
+        let enabled = options
+            .and_then(|options| options.pointer("/preview/diagrams"))
+            .and_then(serde_json::Value::as_bool);
+        Self(enabled.unwrap_or(true))
+    }
 }
 
 impl PreviewState {
@@ -238,6 +262,16 @@ impl AsciiDocLsp {
             .default_stylesheet()
             .await
             .map_err(preview_error)?;
+        let DiagramSetting(diagrams) = *self.preview.diagrams.lock();
+        if diagrams && !converter.enable_diagrams().await.map_err(preview_error)? {
+            self.client
+                .log_message(
+                    MessageType::INFO,
+                    "Diagrams are not rendered in the preview: Asciidoctor cannot load the \
+                     asciidoctor-diagram gem (install it with `gem install asciidoctor-diagram`)",
+                )
+                .await;
+        }
         let preview =
             preview::Preview::start(converter, preview_converter::DEBOUNCE, stylesheet, root)
                 .await
@@ -913,6 +947,8 @@ impl LanguageServer for AsciiDocLsp {
         if let Some(root) = root_path {
             *self.root.lock() = Some(root);
         }
+        *self.preview.diagrams.lock() =
+            DiagramSetting::from_options(params.initialization_options.as_ref());
 
         self.client
             .log_message(MessageType::INFO, "asciidoc-lsp initialized")
@@ -3055,6 +3091,14 @@ mod tests {
     async fn initialized_server(
         root: &Path,
     ) -> (LspService<AsciiDocLsp>, tower_lsp_server::ClientSocket) {
+        initialized_server_with(root, None).await
+    }
+
+    /// [`initialized_server`], with the client's `initializationOptions`.
+    async fn initialized_server_with(
+        root: &Path,
+        options: Option<serde_json::Value>,
+    ) -> (LspService<AsciiDocLsp>, tower_lsp_server::ClientSocket) {
         let (service, socket) = LspService::new(AsciiDocLsp::new);
         service
             .inner()
@@ -3063,6 +3107,7 @@ mod tests {
                     uri: file_uri(root),
                     name: "test".into(),
                 }]),
+                initialization_options: options,
                 ..Default::default()
             })
             .await
@@ -6460,6 +6505,62 @@ mod tests {
         let (port, token) = address(&preview);
         *server.preview.server.lock() = Some(Arc::new(preview));
         Some((book_uri, chapter_uri, Stream::open(port, &token).await))
+    }
+
+    /// The preview of the `inline.adoc` fixture, started by a server that got
+    /// `options` in `initialize`: the page text up to the diagram's source.
+    async fn diagram_preview_page(options: serde_json::Value) -> String {
+        let tmp = crate::test_support::fixture_copy("diagram_blocks");
+        let root = tmp.path().canonicalize().unwrap();
+        let (service, _socket) = initialized_server_with(&root, Some(options)).await;
+        let server = service.inner();
+        let preview = server.ensure_preview().await.unwrap();
+        let (port, token) = preview::testing::address(&preview);
+        let mut stream = preview::testing::Stream::open(port, &token).await;
+        let file = root.join("inline.adoc");
+        preview.request_convert(preview_converter::ConvertRequest {
+            text: fs::read_to_string(&file).unwrap(),
+            file,
+            attributes: Vec::new(),
+            overlay: Vec::new(),
+            toc: None,
+        });
+        stream.until("inline-block-source").await
+    }
+
+    #[tokio::test]
+    async fn test_the_diagrams_option_of_initialize_reaches_the_converter() {
+        if !crate::test_support::gem_available("asciidoctor-diagram") {
+            return;
+        }
+        let off = diagram_preview_page(serde_json::json!({"preview": {"diagrams": false}})).await;
+        assert!(off.contains("listingblock"), "{off}");
+        assert!(!off.contains("fake-d2-wrapper"), "{off}");
+        let on = diagram_preview_page(serde_json::json!({})).await;
+        assert!(on.contains("fake-d2-wrapper"), "{on}");
+    }
+
+    #[test]
+    fn test_diagrams_are_on_unless_the_client_turns_them_off() {
+        use serde_json::json;
+        assert_eq!(DiagramSetting::from_options(None), DiagramSetting(true));
+        assert_eq!(
+            DiagramSetting::from_options(Some(&json!({}))),
+            DiagramSetting(true)
+        );
+        assert_eq!(
+            DiagramSetting::from_options(Some(&json!({"preview": {"diagrams": false}}))),
+            DiagramSetting(false)
+        );
+        assert_eq!(
+            DiagramSetting::from_options(Some(&json!({"preview": {"diagrams": true}}))),
+            DiagramSetting(true)
+        );
+        // Not a boolean: the default holds.
+        assert_eq!(
+            DiagramSetting::from_options(Some(&json!({"preview": {"diagrams": "no"}}))),
+            DiagramSetting(true)
+        );
     }
 
     #[tokio::test]

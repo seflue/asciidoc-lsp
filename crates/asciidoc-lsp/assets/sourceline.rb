@@ -13,6 +13,14 @@
 #   preview server serves; the root comes in ASCIIDOC_LSP_ROOT. The output ends
 #   with `<script id="adoc-image-files">`, a JSON array of those paths: the
 #   server serves only files the shown document names there.
+# - Diagram runs write their images to the folder in ASCIIDOC_LSP_GENERATED.
+#   The image nodes the diagram processor creates (blocks and inline macros)
+#   carry a role while converting; the postprocessor lists the `src` of each
+#   marked image whose file is in that folder in
+#   `<script id="adoc-generated-images">`, before the image list, and removes
+#   the role. The server serves exactly those from that folder.
+#   Their `src` ends in `?v=<digest of the file>`, so it changes with the
+#   content even where the file name does not.
 #
 # - Embedded output drops what the standalone page does for `:toc: left|right`:
 #   the toc div class (`toc-class`, default `toc2`) and the body classes
@@ -33,6 +41,7 @@
 # Loaded with `asciidoctor -r <this file>`.
 require 'asciidoctor/extensions'
 require 'cgi'
+require 'digest'
 require 'json'
 require 'stringio'
 
@@ -100,10 +109,27 @@ module AdocIncludes
 end
 Asciidoctor::PreprocessorReader.prepend AdocIncludes::Recorder
 
+# Marks the image node of every generated diagram with a role, so the
+# postprocessor knows which images the run produced and under which
+# `imagesdir` the converter wrote each one.
+module AdocDiagramMark
+  ROLE = 'adoc-lsp-generated'
+
+  def create_image_block(*args)
+    node = super
+    node.add_role ROLE
+    node
+  end
+end
+
 class SourceLinePreprocessor < Asciidoctor::Extensions::Preprocessor
   # The CLI has no --sourcemap in 2.0.x; the extension API turns it on.
   def process(doc, reader)
     doc.sourcemap = true
+    # The gem loads after this file, so its mixin can only be reached now;
+    # before the first block is parsed.
+    mixin = defined?(Asciidoctor::Diagram::DiagramProcessor) && Asciidoctor::Diagram::DiagramProcessor
+    mixin.prepend AdocDiagramMark if mixin && !mixin.ancestors.include?(AdocDiagramMark)
     AdocIncludes::LIST.clear
     reader
   end
@@ -301,6 +327,13 @@ class ImageSrcPostprocessor < Asciidoctor::Extensions::Postprocessor
   IMG_SRC = /(<img\b[^>]*?\ssrc=")([^"]*)(")/
   # At least two characters: `C:/` is a Windows path, not a scheme.
   SCHEME = /\A[a-zA-Z][a-zA-Z0-9+.\-]+:/
+  # An image block up to the end of its content div, which is the first
+  # `</div>`: an inline SVG without an `<img>` never takes the image of a
+  # later block.
+  IMAGE_BLOCK = %r{<div\b[^>]*?\sclass="imageblock[^"]*"[^>]*>(?:(?!</div>).)*}m
+  # An inline image (`<span class="image ...">`) up to its closing `</span>`.
+  IMAGE_INLINE = %r{<span\b[^>]*?\sclass="image[^"]*"[^>]*>(?:(?!</span>).)*}m
+  MARKER = " #{AdocDiagramMark::ROLE}"
 
   def process(doc, output)
     root = ENV['ASCIIDOC_LSP_ROOT']
@@ -308,16 +341,36 @@ class ImageSrcPostprocessor < Asciidoctor::Extensions::Postprocessor
     roots = [File.expand_path(root), AdocBufferOverlay.canonical(root)].uniq
     base = File.expand_path(doc.base_dir)
     images = []
+    generated = []
+    generated_dir = ENV['ASCIIDOC_LSP_GENERATED']
+    marked = []
+    output = output.gsub(Regexp.union(IMAGE_BLOCK, IMAGE_INLINE)) do |block|
+      next block unless block.include?(MARKER)
+      src = block[IMG_SRC, 2]
+      marked << src if src
+      block.sub(MARKER, '')
+    end
     rewritten = output.gsub(IMG_SRC) do
       head, src, tail = $1, $2, $3
       rel = relative_to_root(src, base, roots)
       images << rel if rel && rel.valid_encoding?
-      rel ? "#{head}files/#{encode(rel)}#{tail}" : "#{head}#{src}#{tail}"
+      version = ''
+      if rel && rel.valid_encoding? && marked.include?(src) && generated_dir && !generated_dir.empty? &&
+         File.file?(generated_file = File.join(generated_dir, File.basename(rel)))
+        generated << rel
+        # A named diagram keeps its file name when its source changes; the
+        # page fetches an unchanged `src` only once, so the URL names the
+        # content.
+        version = "?v=#{Digest::SHA1.file(generated_file).hexdigest[0, 16]}"
+      end
+      rel ? "#{head}files/#{encode(rel)}#{version}#{tail}" : "#{head}#{src}#{tail}"
     end
     # Last in the output, so the server finds it by its end. "</" must not
     # end the script element early.
     json = JSON.generate(images.uniq).gsub('</', '<\/')
-    %(#{rewritten}<script type="application/json" id="adoc-image-files">#{json}</script>\n)
+    generated_json = JSON.generate(generated.uniq).gsub('</', '<\/')
+    list = generated.empty? ? '' : %(<script type="application/json" id="adoc-generated-images">#{generated_json}</script>\n)
+    %(#{rewritten}#{list}<script type="application/json" id="adoc-image-files">#{json}</script>\n)
   end
 
   private

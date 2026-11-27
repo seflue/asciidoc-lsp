@@ -13,6 +13,9 @@ Before 1.0, a minor version may contain breaking changes.
 ### Added
 
 - Plugin for JetBrains IDEs.
+- Preview renders diagrams (`[d2]`, `[plantuml]`, `d2::file.d2[]` ...) when the
+  `asciidoctor-diagram` gem is installed, with the tools and wrappers the
+  document names. `initializationOptions.preview.diagrams: false` turns it off.
 - Path completion in the value of an attribute entry, once the value holds
   a `/` (`:testdir: {docdir}/../`). `{docdir}` and relative paths start from
   the top-level document's folder.

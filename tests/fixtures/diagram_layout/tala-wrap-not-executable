@@ -1,0 +1,3 @@
+#!/bin/bash
+# Like a deck's d2wrap: forces TALA with a fixed seed.
+exec d2 --layout=tala --tala-seeds=1 "$@"

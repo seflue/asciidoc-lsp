@@ -50,6 +50,7 @@ Provides navigation, diagnostics, completions, and refactoring for AsciiDoc proj
 - The page follows the cursor. Scrolling the page moves the editor, and a double-click on a block opens its source line, also in an included file.
 - A TOC select in the toolbar puts the table of contents on the left or right, or hides it. Auto uses the document's `:toc:` or a sidebar for long documents.
 - Clients start it with the `asciidoc.preview.open` command; asciidoc.nvim and the VS Code extension provide it.
+- Diagrams (`[d2]`, `[plantuml]`, `d2::file.d2[]` and so on) are rendered when the `asciidoctor-diagram` gem is installed, with the tools and wrappers your document names (`:d2: {docdir}/d2wrap`). Images and the gem's cache go to a temporary folder, never into the project. The client option `initializationOptions.preview.diagrams` (boolean, default `true`) turns this off, for example when you open untrusted repositories, since rendering runs the programs a document names. In Neovim: `init_options = { preview = { diagrams = false } }` in the server config. The VS Code and JetBrains clients leave the default on and have no setting for it. Without the gem the preview works as before and the log says why diagrams are not rendered. The preview keeps all generated images in one folder, so two diagrams with the same explicit target name under different `imagesdir` values show the same image in the preview; the real build is unaffected.
 
 ### Workspace
 

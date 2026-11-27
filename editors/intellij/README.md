@@ -18,6 +18,8 @@ LSP4IJ shows the server's state and log in *View | Tool Windows | Language Serve
 - *Check* runs the selected binary with `--version` and shows the result.
 - *Apply* restarts the server with the new binary.
 
+The server reads `initializationOptions.preview.diagrams` (boolean, default `true`): whether the preview renders diagrams with asciidoctor-diagram. This plugin does not set it, so diagrams render when the gem is installed; it has no UI for it.
+
 ## Installation
 
 Close the IDEs first: `installPlugins` refuses to run while the IDE is open. `install-jetbrains-dev` checks this before it builds, when an `ide` argument or a single installed IDE says which IDE it is. From the repository root:

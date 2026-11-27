@@ -1,0 +1,7 @@
+= Deck
+:d2: {docdir}/fake-d2
+
+[d2,login,svg,opts=inline,role=spotlight]
+----
+inline-block-source -> done
+----
