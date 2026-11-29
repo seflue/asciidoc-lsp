@@ -25,8 +25,15 @@ Before 1.0, a minor version may contain breaking changes.
   block style names the program in use. Diagrams the preview fails to render
   show as diagnostics on their block.
 - Path completion in the value of an attribute entry, once the value holds
-  a `/` (`:testdir: {docdir}/../`). `{docdir}` and relative paths start from
+  a `/` (`:base: {docdir}/../`). `{docdir}` and relative paths start from
   the top-level document's folder.
+- Hover on an attribute entry whose value climbs with `..` shows the path it
+  names, with `..` popped.
+
+### Changed
+
+- Hover on an include shows the file Asciidoctor reads, with `..` popped and
+  `//` collapsed, instead of the target as substituted.
 
 ## [0.10.0] - 2026-11-23
 

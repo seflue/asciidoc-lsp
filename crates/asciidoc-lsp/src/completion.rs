@@ -493,7 +493,7 @@ fn attribute_value_target(before_cursor: &str) -> Option<(&'static str, usize)> 
     (!entry.choices().is_empty()).then(|| (entry.name, before_cursor.len() - value.len()))
 }
 
-/// A path typed in the value of an attribute entry (`:testdir: {docdir}/../`):
+/// A path typed in the value of an attribute entry (`:base: {docdir}/../`):
 /// the line is one the block tree parses as an attribute entry, and the value
 /// typed so far holds a `/`. The span runs from the value's start to the
 /// cursor.
@@ -3532,9 +3532,9 @@ mod tests {
     const VALUE_FILES: [(&str, &str); 4] = [
         (
             "book/main.adoc",
-            "= B\n:testdir: {docdir}/../\n:local: chapters/\n\ninclude::chapters/ch.adoc[]\n",
+            "= B\n:base: {docdir}/../\n:local: chapters/\n\ninclude::chapters/ch.adoc[]\n",
         ),
-        ("book/chapters/ch.adoc", "== C\n\n:testdir: {docdir}/../\n"),
+        ("book/chapters/ch.adoc", "== C\n\n:base: {docdir}/../\n"),
         ("assets/pic.png", ""),
         ("assets/.hidden", ""),
     ];
@@ -3571,7 +3571,7 @@ mod tests {
         assert_eq!(edit.new_text, "{docdir}/../assets/");
         assert_eq!(
             (edit.range.start.character, edit.range.end.character),
-            (10, 22)
+            (7, 19)
         );
     }
 

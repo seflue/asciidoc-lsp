@@ -807,7 +807,7 @@ fn resolve_node_hover(
             let texts: Vec<(String, String)> = targets
                 .into_iter()
                 .map(|(label, target)| {
-                    let mut text = format!("include::{}[]", target.substituted);
+                    let mut text = format!("include::{}[]", target.shown());
                     if target.is_remote() {
                         text.push_str("\n\n\u{2197} Remote include, not fetched");
                     } else if target.exists {
@@ -965,6 +965,10 @@ fn definition_hover(
     if let Some(resolved) = resolved {
         text.push_str("\n\nResolves to ");
         text.push_str(&resolved);
+    }
+    if let Some(path) = asciidoc_core::targets::popped_value_path(value) {
+        text.push_str("\n\nPath: ");
+        text.push_str(&path.display().to_string());
     }
     text
 }
@@ -5326,6 +5330,51 @@ For details see xref:05_building_block_view.adoc#building-blocks[see Building Bl
     }
 
     // --- hover substitutes references in attribute values ---
+
+    /// A value with a `..` segment shows the path with it popped.
+    #[test]
+    fn test_hover_attribute_entry_shows_the_normalized_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let main = root.join("book/main.adoc");
+        fs::create_dir_all(root.join("book")).unwrap();
+        let content = "= B\n:base: {docdir}/../\n:plain: ./images\n";
+        fs::write(&main, content).unwrap();
+        let ws = Workspace::build(&root, &main);
+        let hover =
+            |line| resolve_hover(content, Position::new(line, 3), &main, Some(&ws)).unwrap();
+        assert_eq!(
+            hover(1),
+            format!(
+                ":base: {{docdir}}/../\n\nResolves to {book}/../\n\nPath: {root}",
+                book = root.join("book").display(),
+                root = root.display()
+            )
+        );
+        assert!(!hover(2).contains("Path:"), "{}", hover(2));
+    }
+
+    /// An include target shows with `..` popped and `//` collapsed.
+    #[test]
+    fn test_hover_include_shows_the_normalized_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let main = root.join("book/main.adoc");
+        fs::create_dir_all(root.join("book")).unwrap();
+        fs::create_dir_all(root.join("shared")).unwrap();
+        fs::write(root.join("shared/a.adoc"), "== A\n").unwrap();
+        let content = "= B\n:base: {docdir}/../\n\ninclude::{base}/shared/a.adoc[]\n";
+        fs::write(&main, content).unwrap();
+        let ws = Workspace::build(&root, &main);
+        let hover = resolve_hover(content, Position::new(3, 20), &main, Some(&ws)).unwrap();
+        assert!(
+            hover.starts_with(&format!(
+                "include::{}[]",
+                root.join("shared/a.adoc").display()
+            )),
+            "{hover}"
+        );
+    }
 
     #[test]
     fn test_hover_attribute_ref_substitutes_references() {

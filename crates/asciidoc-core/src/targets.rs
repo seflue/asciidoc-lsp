@@ -75,6 +75,20 @@ pub struct Resolved {
     pub result: TargetResult,
 }
 
+/// The path an attribute value names with its `..` segments popped, when it
+/// has one and popping leaves no `..` (`/a/book/../` gives `/a`). Asciidoctor
+/// keeps the value as substituted; a path built from it pops them.
+#[must_use]
+pub fn popped_value_path(value: &str) -> Option<PathBuf> {
+    if is_uri(value) || !value.split('/').any(|segment| segment == "..") {
+        return None;
+    }
+    let path = normalize_lexically(Path::new(value));
+    path.components()
+        .all(|c| c != std::path::Component::ParentDir)
+        .then_some(path)
+}
+
 /// The result of a [`Target`], by kind.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TargetResult {
@@ -103,6 +117,19 @@ pub struct IncludeResult {
 }
 
 impl IncludeResult {
+    /// The target as the file Asciidoctor reads: `..` popped, as its
+    /// `PathResolver#system_path` does, and `//` collapsed. A URI stays as
+    /// substituted.
+    #[must_use]
+    pub fn shown(&self) -> String {
+        if self.is_remote() {
+            return self.substituted.clone();
+        }
+        normalize_lexically(Path::new(&self.substituted))
+            .display()
+            .to_string()
+    }
+
     /// The target is a URI: Asciidoctor fetches it or not, it is never a
     /// file here.
     #[must_use]
