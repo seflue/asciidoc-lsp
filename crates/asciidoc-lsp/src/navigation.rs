@@ -945,7 +945,9 @@ fn entry_text(name: &str, raw: Option<&str>) -> String {
 }
 
 /// Hover text for one definition: the entry (`:name!:` for either unset form,
-/// as `:!name:` is shown normalised), then what it resolves to where it differs.
+/// as `:!name:` is shown normalised), then the substituted value where it
+/// differs, and the path it names: relative to the config file for a config
+/// entry, else with `..` popped.
 fn definition_hover(
     ws: &Workspace,
     doc_path: &Path,
@@ -956,15 +958,19 @@ fn definition_hover(
         return entry_text(name, None);
     };
     let mut text = entry_text(name, Some(raw));
-    let resolved = if definition.origin == AttributeOrigin::Config {
-        config_relative_path(ws, doc_path, value).map(|path| path.display().to_string())
+    let config_path = if definition.origin == AttributeOrigin::Config {
+        config_relative_path(ws, doc_path, value)
     } else {
         None
+    };
+    if let Some(path) = config_path {
+        text.push_str("\n\nPath: ");
+        text.push_str(&path.display().to_string());
+        return text;
     }
-    .or_else(|| (value != raw).then(|| value.clone()));
-    if let Some(resolved) = resolved {
-        text.push_str("\n\nResolves to ");
-        text.push_str(&resolved);
+    if value != raw {
+        text.push_str("\n\nValue: ");
+        text.push_str(value);
     }
     if let Some(path) = asciidoc_core::targets::popped_value_path(value) {
         text.push_str("\n\nPath: ");
@@ -5346,7 +5352,7 @@ For details see xref:05_building_block_view.adoc#building-blocks[see Building Bl
         assert_eq!(
             hover(1),
             format!(
-                ":base: {{docdir}}/../\n\nResolves to {book}/../\n\nPath: {root}",
+                ":base: {{docdir}}/../\n\nValue: {book}/../\n\nPath: {root}",
                 book = root.join("book").display(),
                 root = root.display()
             )
@@ -5392,7 +5398,7 @@ For details see xref:05_building_block_view.adoc#building-blocks[see Building Bl
 
         let hover = resolve_hover(content, pos, &a, Some(&ws)).unwrap();
         assert!(
-            hover.starts_with(":imagesdir: {assets}/img\n\nResolves to doc/assets/img"),
+            hover.starts_with(":imagesdir: {assets}/img\n\nValue: doc/assets/img"),
             "got: {hover}"
         );
     }
@@ -5409,7 +5415,7 @@ For details see xref:05_building_block_view.adoc#building-blocks[see Building Bl
         let hover = resolve_hover(content, at_reference(4), &paths[0], Some(&ws)).unwrap();
         assert_eq!(
             hover,
-            ":imagesdir: {imagesdir}/sub\n\nResolves to img/sub\n\nDefined in m.adoc:3"
+            ":imagesdir: {imagesdir}/sub\n\nValue: img/sub\n\nDefined in m.adoc:3"
         );
     }
 
@@ -5428,7 +5434,7 @@ For details see xref:05_building_block_view.adoc#building-blocks[see Building Bl
         let hover = resolve_hover(chapter, at_reference(2), &paths[2], Some(&ws)).unwrap();
         assert_eq!(
             hover,
-            ":custom: {base}/x\n\nResolves to B/x\n\nDefined in attrs.adoc:1"
+            ":custom: {base}/x\n\nValue: B/x\n\nDefined in attrs.adoc:1"
         );
     }
 
@@ -5450,7 +5456,7 @@ For details see xref:05_building_block_view.adoc#building-blocks[see Building Bl
         );
         assert_eq!(
             resolve_hover(content, second, &paths[0], Some(&ws)).unwrap(),
-            ":x: {x} two\n\nResolves to one two"
+            ":x: {x} two\n\nValue: one two"
         );
     }
 
@@ -5468,8 +5474,8 @@ For details see xref:05_building_block_view.adoc#building-blocks[see Building Bl
         };
         assert_eq!(
             resolve_hover(shared, pos, &paths[2], Some(&ws)).unwrap(),
-            "In m1.adoc:\n:custom: {base}/x\n\nResolves to A/x\n\n\
-             In m2.adoc:\n:custom: {base}/x\n\nResolves to B/x"
+            "In m1.adoc:\n:custom: {base}/x\n\nValue: A/x\n\n\
+             In m2.adoc:\n:custom: {base}/x\n\nValue: B/x"
         );
     }
 
@@ -5513,7 +5519,7 @@ For details see xref:05_building_block_view.adoc#building-blocks[see Building Bl
         assert_eq!(
             resolve_hover(child, pos, &paths[1], Some(&ws)).unwrap(),
             format!(
-                ":d: {{d}}/more\n\nResolves to {}/up/more\n\nOverrides :d: ./up (../.asciidoctorconfig:2)",
+                ":d: {{d}}/more\n\nPath: {}/up/more\n\nOverrides :d: ./up (../.asciidoctorconfig:2)",
                 sub.display()
             )
         );
@@ -5686,7 +5692,7 @@ For details see xref:05_building_block_view.adoc#building-blocks[see Building Bl
         };
         assert_eq!(
             resolve_hover(child, pos, &paths[1], Some(&ws)).unwrap(),
-            ":c: {a}\n\nResolves to z"
+            ":c: {a}\n\nValue: z"
         );
     }
 
@@ -5708,7 +5714,7 @@ For details see xref:05_building_block_view.adoc#building-blocks[see Building Bl
         };
         assert_eq!(
             resolve_hover(content, pos, &non_canonical, Some(&ws)).unwrap(),
-            ":x: {x} two\n\nResolves to one two"
+            ":x: {x} two\n\nValue: one two"
         );
     }
 
@@ -6021,7 +6027,7 @@ For details see xref:05_building_block_view.adoc#building-blocks[see Building Bl
         let hover = resolve_hover(content, pos, &paths[0], Some(&ws)).unwrap();
         assert_eq!(
             hover,
-            ":imagesdir: {assets}/img\n\nResolves to doc/assets/img\n\nImages directory"
+            ":imagesdir: {assets}/img\n\nValue: doc/assets/img\n\nImages directory"
         );
     }
 
@@ -6214,8 +6220,8 @@ For details see xref:05_building_block_view.adoc#building-blocks[see Building Bl
         };
         assert_eq!(
             resolve_hover(shared, pos, &paths[2], Some(&ws)).unwrap(),
-            "In m1.adoc:\n:imagesdir: {base}/img\n\nResolves to A/img\n\n\
-             In m2.adoc:\n:imagesdir: {base}/img\n\nResolves to B/img\n\n\
+            "In m1.adoc:\n:imagesdir: {base}/img\n\nValue: A/img\n\n\
+             In m2.adoc:\n:imagesdir: {base}/img\n\nValue: B/img\n\n\
              Images directory"
         );
     }

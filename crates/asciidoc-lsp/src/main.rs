@@ -6207,7 +6207,7 @@ mod tests {
         assert_eq!(
             hover_text(server, &uri, position_of(&text, "{imagesdir}", 2)).await,
             Some(format!(
-                ":imagesdir: ./images\n\nResolves to {}\n\nDefined in .asciidoctorconfig:1",
+                ":imagesdir: ./images\n\nPath: {}\n\nDefined in .asciidoctorconfig:1",
                 path("sub/images")
             ))
         );
@@ -6220,8 +6220,8 @@ mod tests {
         );
     }
 
-    /// "Resolves to" shows only for a reference whose value comes
-    /// from a config. A `./` value from the document header, and hover on an
+    /// A path relative to the config shows only for a reference whose value
+    /// comes from a config. A `./` value from the document header, and hover on an
     /// attribute entry, show the value without a resolved path (committed fixture
     /// `tests/fixtures/config_relative_values`, `sub/header.adoc`).
     #[tokio::test]

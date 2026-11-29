@@ -34,6 +34,8 @@ Before 1.0, a minor version may contain breaking changes.
 
 - Hover on an include shows the file Asciidoctor reads, with `..` popped and
   `//` collapsed, instead of the target as substituted.
+- Attribute hover labels the substituted value `Value:` and a path `Path:`
+  (relative to the config file for a config entry), instead of `Resolves to`.
 
 ## [0.10.0] - 2026-11-23
 
