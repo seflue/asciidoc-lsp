@@ -23,6 +23,12 @@ test:
 test-js:
     node --test crates/asciidoc-lsp/tests/js/*.test.js
 
+# Browser tests of the deck preview (needs Node 20+, Chromium at $CHROMIUM or
+# /usr/bin/chromium, asciidoctor-revealjs; not part of ci)
+test-e2e: build
+    npm ci --prefix crates/asciidoc-lsp/tests/e2e --no-audit --no-fund
+    ASCIIDOC_LSP_BIN="$(just -f {{justfile()}} bin-path)" node --test crates/asciidoc-lsp/tests/e2e/*.test.js
+
 # Run clippy lints (warnings = errors)
 lint:
     cargo clippy -- -D warnings

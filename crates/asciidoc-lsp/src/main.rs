@@ -269,7 +269,11 @@ impl AsciiDocLsp {
             .await
             .map_err(preview_error)?;
         let DiagramSetting(diagrams) = *self.preview.diagrams.lock();
-        if diagrams && !converter.enable_diagrams().await.map_err(preview_error)? {
+        let loaded = converter
+            .enable_gems(diagrams)
+            .await
+            .map_err(preview_error)?;
+        if diagrams && !loaded.diagrams {
             self.client
                 .log_message(
                     MessageType::INFO,
@@ -453,6 +457,8 @@ impl AsciiDocLsp {
             })
             .collect();
         let attributes = workspace.map_or_default(|ws| ws.attributes().config_attributes(&file));
+        let detected =
+            workspace.is_some_and(|ws| asciidoc_core::revealjs::is_deck_document(ws, &file));
         Some(preview_converter::ConvertRequest {
             file,
             text,
@@ -462,6 +468,7 @@ impl AsciiDocLsp {
                 mode: *self.preview.toc.lock(),
                 previous: None,
             }),
+            deck: preview_converter::DeckInstruction { detected },
         })
     }
 
@@ -2097,7 +2104,7 @@ fn editor_request(
                 selection: Some(Range::new(start, start)),
             }))
         }
-        // The LSP handles it itself, see `forward_page_actions`.
+        // The LSP handles these itself, see `forward_page_actions`.
         preview::PageAction::Toc(_) => None,
         preview::PageAction::Scroll { file, line, cursor } => {
             let active = active?;
@@ -6613,6 +6620,25 @@ mod tests {
         Some((book_uri, chapter_uri, Stream::open(port, &token).await))
     }
 
+    #[tokio::test]
+    async fn test_the_preview_request_of_a_deck_says_it_is_one() {
+        let tmp = crate::test_support::fixture_copy("deck_slides");
+        let root = tmp.path().canonicalize().unwrap();
+        fs::write(root.join("page.adoc"), "= Page\n\nText.\n").unwrap();
+        let (service, _socket) = initialized_server(&root).await;
+        let server = service.inner();
+        let deck = server
+            .preview_request(&file_uri(&root.join("deck.adoc")))
+            .unwrap();
+        // The `revealjs_*` attributes come from the included header.
+        assert!(deck.deck.detected);
+        assert!(deck.deck.wants_deck());
+        let page = server
+            .preview_request(&file_uri(&root.join("page.adoc")))
+            .unwrap();
+        assert!(!page.deck.detected);
+    }
+
     /// The preview of the `inline.adoc` fixture, started by a server that got
     /// `options` in `initialize`: the page text up to the diagram's source.
     async fn diagram_preview_page(options: serde_json::Value) -> String {
@@ -6630,6 +6656,7 @@ mod tests {
             attributes: Vec::new(),
             overlay: Vec::new(),
             toc: None,
+            deck: preview_converter::DeckInstruction::default(),
         });
         stream.until("inline-block-source").await
     }
@@ -6928,6 +6955,7 @@ mod tests {
             attributes: Vec::new(),
             overlay: Vec::new(),
             toc: None,
+            deck: preview_converter::DeckInstruction::default(),
         });
     }
 

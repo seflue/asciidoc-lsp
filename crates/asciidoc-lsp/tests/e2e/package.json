@@ -1,0 +1,9 @@
+{
+  "name": "asciidoc-lsp-e2e",
+  "private": true,
+  "description": "Browser tests of the deck preview; run with `just test-e2e`",
+  "devDependencies": {
+    "playwright-core": "1.48.2",
+    "reveal.js": "6.0.2"
+  }
+}

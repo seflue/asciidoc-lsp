@@ -1,0 +1,22 @@
+= Assets
+:revealjsdir: ../reveal.js
+:revealjs_theme: white
+:customcss: ../theme/custom.css
+:docinfo: shared
+:docinfodir: ../theme
+
+[background-image=images/bg.png]
+== Background
+
+Text.
+
+[background-video=media/clip.mp4]
+== Video
+
+video::media/clip.mp4[]
+
+== Outside
+
+image::../reveal.js/dist/logo.png[Logo]
+
+link:../secret.txt[Secret]

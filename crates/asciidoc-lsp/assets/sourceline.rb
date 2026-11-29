@@ -4,6 +4,8 @@
 # - `data-line-N` is the line of the block in its own file.
 # - `data-src-K` is added for blocks from an included file; K indexes the
 #   file table in the page's `<script id="adoc-source-files">`.
+# - In a reveal.js deck, whose converter puts no class on `<li>`, a list
+#   item's text starts with an empty `<span>` that carries its markers.
 # - `<script id="adoc-source-includes">` lists the includes as
 #   `{parent, line, file}`: the directive stands on `line` (1-based) of file
 #   `parent`, and pulls in `file`; both are file table indices, `parent` is
@@ -204,8 +206,19 @@ class SourceLineTreeprocessor < Asciidoctor::Extensions::Treeprocessor
     [file, line + loc.lineno - 1]
   end
 
+  # reveal.js `%step` list items become fragments, but the revealjs
+  # converter writes no role on `<li>`: in a deck, an empty span with the
+  # markers at the start of the item's text stands for the item. The text is
+  # still source, so the span goes in through the pass macro.
+  def mark_list_item(node, role)
+    return unless node.is_a?(Asciidoctor::ListItem) && node.text?
+    return unless %i[ulist olist].include? node.parent.context
+    node.text = %(pass:[<span class="#{role}"></span>]#{node.instance_variable_get :@text})
+  end
+
   def process(doc)
     docfile = doc.attr 'docfile'
+    deck = doc.backend == 'revealjs'
     files = []
     places = {}
     doc.find_by(traverse_documents: true).each do |node|
@@ -221,6 +234,7 @@ class SourceLineTreeprocessor < Asciidoctor::Extensions::Treeprocessor
         role = "data-src-#{idx} #{role}"
       end
       node.add_role role
+      mark_list_item(node, role) if deck
     end
     main = AdocBufferOverlay.canonical(docfile.to_s)
     # A file that rendered nothing still gets an index, so its include is
@@ -377,6 +391,35 @@ end
 # workspace root. The page lives at `/<token>/`, so `images/a.png` would
 # resolve there and `../images/a.png` would drop the token; `files/...` is
 # relative to the page and goes through the server's file route.
+#
+# A deck whose `revealjsdir` folder holds no `dist/reveal.js` would show a
+# blank page: it loads reveal.js from the CDN instead, and the deck notice
+# (`adoc-deck-notice`, written by ImageSrcPostprocessor) tells the reader.
+class DeckRevealDirTreeprocessor < Asciidoctor::Extensions::Treeprocessor
+  CDN = 'https://cdn.jsdelivr.net/npm/reveal.js@6.0.2'
+  NOTICE = 'adoc-lsp-deck-notice'
+
+  def process(doc)
+    return unless doc.backend == 'revealjs'
+    value = doc.attr 'revealjsdir', 'reveal.js'
+    return if value.start_with?('//') || value.match?(ImageSrcPostprocessor::SCHEME)
+    # `~` is no home folder in a URL; keep expand_path from reading it so.
+    value = "./#{value}" if value.start_with?('~')
+    dir = File.expand_path(value, doc.base_dir)
+    return if File.file?(File.join(dir, 'dist', 'reveal.js'))
+    doc.set_attr 'revealjsdir', CDN
+    doc.set_attr NOTICE, "reveal.js not found in #{dir}: the preview loads reveal.js 6.0.2 " \
+                         'from cdn.jsdelivr.net. Point :revealjsdir: at your reveal.js copy.'
+    nil
+  end
+end
+
+# In a deck, slide media (`data-background-image`, `data-background-video`,
+# `<video src>`) below the root go the same way. The deck's assets are the
+# folders of `revealjsdir` and `docinfodir` and the file of `customcss`,
+# resolved against the document's folder, also outside the root; every
+# `href` and `src` that names a path in one of them, docinfo content
+# included, becomes `assets/<n>/<path>`, `n` its index in the asset list.
 class ImageSrcPostprocessor < Asciidoctor::Extensions::Postprocessor
   IMG_SRC = /(<img\b[^>]*?\ssrc=")([^"]*)(")/
   # At least two characters: `C:/` is a Windows path, not a scheme.
@@ -388,12 +431,17 @@ class ImageSrcPostprocessor < Asciidoctor::Extensions::Postprocessor
   # An inline image (`<span class="image ...">`) up to its closing `</span>`.
   IMAGE_INLINE = %r{<span\b[^>]*?\sclass="image[^"]*"[^>]*>(?:(?!</span>).)*}m
   MARKER = " #{AdocDiagramMark::ROLE}"
+  # A deck's tags other than `<img>`, and their attributes that name a file.
+  DECK_TAG = /<(?!img\b)([a-zA-Z][a-zA-Z0-9-]*)\b[^>]*>/
+  DECK_URL = /(\s(href|src|data-background-image|data-background-video)=")([^"]*)(")/
+  MEDIA = %w[data-background-image data-background-video].freeze
 
   def process(doc, output)
     root = ENV['ASCIIDOC_LSP_ROOT']
     return output if root.nil? || root.empty?
     roots = [File.expand_path(root), AdocBufferOverlay.canonical(root)].uniq
     base = File.expand_path(doc.base_dir)
+    assets = doc.backend == 'revealjs' ? deck_assets(doc, base) : nil
     images = []
     generated = []
     generated_dir = ENV['ASCIIDOC_LSP_GENERATED']
@@ -417,17 +465,81 @@ class ImageSrcPostprocessor < Asciidoctor::Extensions::Postprocessor
         # content.
         version = "?v=#{Digest::SHA1.file(generated_file).hexdigest[0, 16]}"
       end
-      rel ? "#{head}files/#{encode(rel)}#{version}#{tail}" : "#{head}#{src}#{tail}"
+      next "#{head}files/#{encode(rel)}#{version}#{tail}" if rel
+      asset = assets && asset_url(src, base, assets)
+      asset ? "#{head}#{asset}#{tail}" : "#{head}#{src}#{tail}"
+    end
+    deck_list = ''
+    if assets
+      rewritten = rewrite_deck_urls(rewritten, base, roots, assets, images)
+      # "</" must not end the script element early.
+      deck_list = %(<script type="application/json" id="adoc-deck-assets">#{JSON.generate(assets).gsub('</', '<\/')}</script>\n)
+      notice = doc.attr DeckRevealDirTreeprocessor::NOTICE
+      # Before the lists, so it stays in the page the server serves.
+      deck_list = %(<script type="application/json" id="adoc-deck-notice">#{JSON.generate(notice).gsub('</', '<\/')}</script>\n#{deck_list}) if notice
     end
     # Last in the output, so the server finds it by its end. "</" must not
     # end the script element early.
     json = JSON.generate(images.uniq).gsub('</', '<\/')
     generated_json = JSON.generate(generated.uniq).gsub('</', '<\/')
     list = generated.empty? ? '' : %(<script type="application/json" id="adoc-generated-images">#{generated_json}</script>\n)
-    %(#{rewritten}#{list}<script type="application/json" id="adoc-image-files">#{json}</script>\n)
+    %(#{rewritten}#{deck_list}#{list}<script type="application/json" id="adoc-image-files">#{json}</script>\n)
   end
 
   private
+
+  # The absolute paths of the deck's asset folders and file; URLs and unset
+  # attributes name none. `revealjsdir` defaults to `reveal.js` and an empty
+  # `customcss` to `asciidoctor-revealjs.css`, as in the converter.
+  def deck_assets(doc, base)
+    customcss = doc.attr 'customcss'
+    customcss = 'asciidoctor-revealjs.css' if customcss&.empty?
+    [doc.attr('revealjsdir', 'reveal.js'), customcss, doc.attr('docinfodir')].filter_map do |value|
+      next nil if value.nil? || value.empty? || value.start_with?('//') || value.match?(SCHEME)
+      # `~` is no home folder in a URL; keep expand_path from reading it so.
+      value = "./#{value}" if value.start_with?('~')
+      File.expand_path(value, base)
+    end
+  end
+
+  # The deck's tags other than `<img>`: slide media below the root become
+  # `files/...` and join `images`, the rest of their file attributes go to
+  # the assets.
+  def rewrite_deck_urls(output, base, roots, assets, images)
+    output.gsub(DECK_TAG) do |tag|
+      name = $1.downcase
+      tag.gsub(DECK_URL) do
+        head, attribute, src, tail = $1, $2, $3, $4
+        if MEDIA.include?(attribute) || (attribute == 'src' && name == 'video')
+          rel = relative_to_root(src, base, roots)
+          if rel && rel.valid_encoding?
+            images << rel
+            next "#{head}files/#{encode(rel)}#{tail}"
+          end
+        end
+        asset = asset_url(src, base, assets)
+        asset ? "#{head}#{asset}#{tail}" : "#{head}#{src}#{tail}"
+      end
+    end
+  end
+
+  # `assets/<n>/<path>` for a `src` that names the asset file `n` or a path
+  # in the asset folder `n`, the first that fits; nil otherwise.
+  def asset_url(src, base, assets)
+    return nil if src.empty? || src.start_with?('//') || src.match?(SCHEME)
+    path = decode(src.gsub('&amp;', '&'))
+    path = "./#{path}" if path.start_with?('~')
+    full = File.expand_path(path, base)
+    assets.each_with_index do |asset, index|
+      return "assets/#{index}/#{encode(File.basename(asset))}" if full == asset && File.file?(asset)
+      prefix = asset.end_with?('/') ? asset : "#{asset}/"
+      return "assets/#{index}/#{encode(full[prefix.size..])}" if full.start_with?(prefix)
+    end
+    nil
+  rescue ArgumentError, EncodingError
+    # One odd target must not fail the whole conversion.
+    nil
+  end
 
   # The path of `src` below a root, or nil for URLs with a scheme, `//` URLs,
   # and files outside every root.
@@ -468,6 +580,7 @@ Asciidoctor::Extensions.register do
   preprocessor SourceLinePreprocessor
   treeprocessor SourceLineTreeprocessor
   treeprocessor TocOverrideTreeprocessor
+  treeprocessor DeckRevealDirTreeprocessor
   postprocessor SourceFilesPostprocessor
   postprocessor TocLayoutPostprocessor
   postprocessor TocReportPostprocessor

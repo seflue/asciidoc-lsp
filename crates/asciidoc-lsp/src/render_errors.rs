@@ -68,7 +68,9 @@ fn locate(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::preview_converter::{AsciidoctorConverter, Convert as _, ConvertRequest};
+    use crate::preview_converter::{
+        AsciidoctorConverter, Convert as _, ConvertRequest, DeckInstruction,
+    };
     use crate::test_support::scanned;
 
     fn error(file: Option<&str>, line: Option<usize>) -> RenderError {
@@ -184,7 +186,7 @@ mod tests {
         let mut ws = Workspace::new(&root);
         ws.scan_workspace();
         let mut converter = AsciidoctorConverter::new().unwrap().with_root(root.clone());
-        assert!(converter.enable_diagrams().await.unwrap());
+        assert!(converter.enable_gems(true).await.unwrap().diagrams);
         let file = root.join(name);
         converter
             .convert(&ConvertRequest {
@@ -193,6 +195,7 @@ mod tests {
                 attributes: Vec::new(),
                 overlay: Vec::new(),
                 toc: None,
+                deck: DeckInstruction::default(),
             })
             .await
             .unwrap();

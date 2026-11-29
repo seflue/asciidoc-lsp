@@ -113,11 +113,15 @@
           echoWindow - (now - lastOwn)
         )
       },
+      /**
+       * The trailing timer is due: `send`, `drop`, or `later` when it fired
+       * before the window ended (coarse browser clocks); then schedule it
+       * again after `delay`. A cursor event or the page's own scroll in
+       * between has cleared `pending` already, so it drops.
+       */
       onTimer: function (now) {
-        if (!pending || !quiet(now)) {
-          pending = false
-          return 'drop'
-        }
+        if (pending && !quiet(now)) return 'later'
+        if (!pending) return 'drop'
         pending = false
         lastSent = now
         return 'send'

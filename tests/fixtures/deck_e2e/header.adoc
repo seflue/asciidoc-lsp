@@ -1,0 +1,3 @@
+:revealjs_theme: white
+:revealjs_hash: true
+:revealjsdir: reveal.js

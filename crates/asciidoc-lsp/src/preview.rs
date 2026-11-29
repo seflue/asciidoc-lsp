@@ -16,14 +16,24 @@
 //! image file below the workspace root that the shown document names. The
 //! converter lists those images at the end of its HTML; the server resolves
 //! each to a canonical path and serves a request only if its own canonical
-//! path is in that list and has an image extension, so `..`, symlinks and
+//! path is in that list and has an image or video extension, so `..`, symlinks and
 //! files the document does not use stay out.
 //!
+//! While the last conversion is a deck, the page URL serves that deck, the
+//! latest one, with `scroll-map.js`, `page-sync.js`, `deck-map.js` and
+//! `deck-page.js` added, under a policy that allows inline scripts and
+//! cdnjs. `assets/<n>/<path>` serves the
+//! deck's own assets: entry `n` of the converter's asset list (the folders
+//! of `revealjsdir` and `docinfodir`, the file of `customcss`), also outside
+//! the workspace root, and only below a listed folder or the listed file.
+//!
 //! Events, each with one line of JSON as data:
-//! - `html`: `{file, lineCount, html}`, a finished conversion of `file`: the
-//!   top-level document in whole-document mode, else the active file. The
-//!   HTML ends with the file table of its includes; the image list is cut
-//!   off before the event goes out.
+//! - `html`: `{file, lineCount, html, deck, notice?}`, a finished conversion
+//!   of `file`: the top-level document in whole-document mode, else the
+//!   active file. The HTML ends with the file table of its includes; the
+//!   image and asset lists are cut off before the event goes out. `deck`
+//!   says whether it is a reveal.js deck; `notice` why a wanted deck fell
+//!   back to the page.
 //! - `cursor`: `{file, line}`; `file` is the file the editor is in, which can
 //!   be one that `file` includes, and `line` a 1-based source line of it, see
 //!   [`Preview::set_cursor`].
@@ -87,6 +97,14 @@ const SCROLL_MAP_JS: &str = include_str!("../assets/preview/scroll-map.js");
 const PAGE_SYNC_JS: &str = include_str!("../assets/preview/page-sync.js");
 const SCROLL_DEBUG_JS: &str = include_str!("../assets/preview/scroll-debug.js");
 const MORPHDOM_JS: &str = include_str!("../assets/preview/morphdom.js");
+const DECK_MAP_JS: &str = include_str!("../assets/preview/deck-map.js");
+const DECK_PAGE_JS: &str = include_str!("../assets/preview/deck-page.js");
+/// The page's own scripts in a deck, appended at its end: after reveal.js,
+/// its initialisation, the footer docinfo and the converter's tables. `deck-page.js`
+/// takes the file table from `scroll-map.js` and the scroll gate from
+/// `page-sync.js`.
+const DECK_SCRIPTS: &str = "<script src=\"scroll-map.js\"></script>\n<script src=\"page-sync.js\"></script>\n\
+                            <script src=\"deck-map.js\"></script>\n<script src=\"deck-page.js\"></script>\n";
 /// Font Awesome 4.7.0 for `:icons: font`; the standalone page links it from a CDN.
 const FONT_AWESOME_CSS: &str = include_str!("../assets/preview/font-awesome.min.css");
 const FONT_AWESOME_WOFF2: &[u8] = include_bytes!("../assets/preview/fontawesome-webfont.woff2");
@@ -270,6 +288,14 @@ struct Shared {
     /// paths below the root the document names as such. A listed path is
     /// served from that folder, by its file name.
     generated: Mutex<Generated>,
+    /// The last conversion's deck, with [`DECK_SCRIPTS`] in it, which the
+    /// page URL serves; `None` while the last conversion was the page.
+    deck_page: Mutex<Option<String>>,
+    /// The canonical asset folders and files the deck on show names
+    /// (`revealjsdir`, `customcss`, `docinfodir`), by their index in the
+    /// converter's list; `None` for one that does not resolve. The only
+    /// paths `assets/` serves, also outside the root. Empty for a page.
+    deck_assets: Mutex<Vec<Option<PathBuf>>>,
 }
 
 /// See [`Shared::generated`].
@@ -360,6 +386,7 @@ impl Shared {
             Ok(html) => {
                 let (html, images) = split_image_list(&html);
                 let (html, generated) = split_generated_list(html);
+                let (html, assets) = split_deck_assets(html);
                 // Before the event: the page asks for the images as soon as
                 // it has the HTML, and may send an action right after.
                 self.set_allowed_images(&images);
@@ -367,6 +394,15 @@ impl Shared {
                     dir: outcome.generated_images.clone(),
                     listed: generated.into_iter().collect(),
                 };
+                *self.deck_assets.lock() = if outcome.deck {
+                    assets
+                        .iter()
+                        .map(|asset| asset.canonicalize().ok())
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                *self.deck_page.lock() = outcome.deck.then(|| with_deck_scripts(html));
                 *self.shown_files.lock() = shown_files(&outcome.file, html);
                 if outcome.generation >= self.toc_since.load(Ordering::SeqCst) {
                     *self.toc_placement.lock() =
@@ -378,14 +414,16 @@ impl Shared {
                     .get(&outcome.file)
                     .copied()
                     .unwrap_or(0);
-                self.publish(Event::new(
-                    EventKind::Html,
-                    &serde_json::json!({
-                        "file": outcome.file.to_string_lossy(),
-                        "lineCount": line_count,
-                        "html": html,
-                    }),
-                ));
+                let mut data = serde_json::json!({
+                    "file": outcome.file.to_string_lossy(),
+                    "lineCount": line_count,
+                    "html": html,
+                    "deck": outcome.deck,
+                });
+                if let Some(notice) = &outcome.notice {
+                    data["notice"] = notice.as_str().into();
+                }
+                self.publish(Event::new(EventKind::Html, &data));
             }
             Err(error) => self.publish(Event::new(
                 EventKind::ConvertError,
@@ -555,6 +593,8 @@ impl Preview {
             toc_placement: Mutex::new(None),
             toc_since: AtomicU64::new(0),
             generated: Mutex::new(Generated::default()),
+            deck_page: Mutex::new(None),
+            deck_assets: Mutex::new(Vec::new()),
         });
         let url = format!("http://127.0.0.1:{port}/{}/", shared.token);
         let (convert, outcomes) = preview_converter::spawn(converter, debounce);
@@ -796,6 +836,8 @@ enum Routed<'a> {
         content_type: &'static str,
         body: &'a [u8],
     },
+    /// The deck on show, under [`DECK_POLICY`].
+    Deck(String),
     Redirect(String),
     Events,
     /// A page action; the body is still to be read.
@@ -804,6 +846,8 @@ enum Routed<'a> {
     Debug,
     /// A workspace file by its still percent-encoded path below the root.
     File(String),
+    /// A deck asset by `<index>/<path>`, the path still percent-encoded.
+    Asset(String),
     Status(u16),
 }
 
@@ -850,23 +894,33 @@ fn route<'a>(shared: &'a Shared, request: &Request<'_>) -> Routed<'a> {
         body: body.as_bytes(),
     };
     match rest {
-        "" => body("text/html; charset=utf-8", &PAGE_WITH_VERSION),
+        "" => match shared.deck_page.lock().clone() {
+            Some(deck) => Routed::Deck(deck),
+            None => body("text/html; charset=utf-8", &PAGE_WITH_VERSION),
+        },
         "style.css" => body("text/css; charset=utf-8", &shared.stylesheet),
         "page.js" => body("text/javascript; charset=utf-8", PAGE_JS),
         "scroll-map.js" => body("text/javascript; charset=utf-8", SCROLL_MAP_JS),
         "page-sync.js" => body("text/javascript; charset=utf-8", PAGE_SYNC_JS),
         "scroll-debug.js" => body("text/javascript; charset=utf-8", SCROLL_DEBUG_JS),
         "morphdom.js" => body("text/javascript; charset=utf-8", MORPHDOM_JS),
+        "deck-map.js" => body("text/javascript; charset=utf-8", DECK_MAP_JS),
+        "deck-page.js" => body("text/javascript; charset=utf-8", DECK_PAGE_JS),
         "font-awesome.min.css" => body("text/css; charset=utf-8", FONT_AWESOME_CSS),
         "fontawesome-webfont.woff2" => Routed::Body {
             content_type: "font/woff2",
             body: FONT_AWESOME_WOFF2,
         },
         "events" => Routed::Events,
-        _ => match rest.strip_prefix("files/") {
-            Some(file) => Routed::File(file.to_owned()),
-            None => Routed::Status(404),
-        },
+        _ => {
+            if let Some(file) = rest.strip_prefix("files/") {
+                Routed::File(file.to_owned())
+            } else if let Some(asset) = rest.strip_prefix("assets/") {
+                Routed::Asset(asset.to_owned())
+            } else {
+                Routed::Status(404)
+            }
+        }
     }
 }
 
@@ -906,16 +960,33 @@ fn reason(status: u16) -> &'static str {
     }
 }
 
+/// The headers every response carries besides its content security policy.
+const COMMON_HEADERS: &str = "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\
+                              Referrer-Policy: no-referrer\r\n";
+
 /// `frame-ancestors` admits only the clients that show the page in an iframe:
 /// VS Code's webview, whose frames sit in the workbench (`vscode-file:`).
 /// Browsers and JCEF load the URL directly and need no entry. Other sites
 /// cannot frame the page without its token.
-const COMMON_HEADERS: &str = "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\
-                              Referrer-Policy: no-referrer\r\n\
-                              Content-Security-Policy: default-src 'none'; script-src 'self'; \
-                              style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: https:; \
-                              connect-src 'self'; base-uri 'none'; form-action 'none'; \
-                              frame-ancestors vscode-webview: vscode-file:\r\n";
+const PAGE_POLICY: &str = "Content-Security-Policy: default-src 'none'; script-src 'self'; \
+                           style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: https:; \
+                           connect-src 'self'; base-uri 'none'; form-action 'none'; \
+                           frame-ancestors vscode-webview: vscode-file:\r\n";
+
+/// [`PAGE_POLICY`] for the deck: `Reveal.initialize` and docinfo are inline
+/// scripts, and the converter loads Font Awesome, `MathJax` and `highlight.js`
+/// from cdnjs. Background videos play from `files/`. The speaker view frames
+/// the page URL in a window of the page's own origin, hence `frame-src` and
+/// `frame-ancestors` `'self'`; `frame-src` also admits `https:` for the
+/// videos the converter embeds from video sites and for
+/// `data-background-iframe`.
+const DECK_POLICY: &str = "Content-Security-Policy: default-src 'none'; \
+                           script-src 'self' 'unsafe-inline' https://cdnjs.cloudflare.com https://cdn.jsdelivr.net; \
+                           style-src 'self' 'unsafe-inline' data: https://cdnjs.cloudflare.com https://cdn.jsdelivr.net; \
+                           font-src 'self' data: https://cdnjs.cloudflare.com https://cdn.jsdelivr.net; \
+                           img-src 'self' data: https:; \
+                           media-src 'self'; connect-src 'self'; frame-src 'self' https:; base-uri 'none'; \
+                           form-action 'none'; frame-ancestors 'self' vscode-webview: vscode-file:\r\n";
 
 async fn write_response(
     stream: &mut TcpStream,
@@ -924,9 +995,29 @@ async fn write_response(
     extra_headers: &str,
     body: &[u8],
 ) -> io::Result<()> {
+    write_response_under(
+        stream,
+        status,
+        content_type,
+        extra_headers,
+        body,
+        PAGE_POLICY,
+    )
+    .await
+}
+
+/// [`write_response`] under the content security policy header `policy`.
+async fn write_response_under(
+    stream: &mut TcpStream,
+    status: u16,
+    content_type: &str,
+    extra_headers: &str,
+    body: &[u8],
+    policy: &str,
+) -> io::Result<()> {
     let head = format!(
         "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\
-         {COMMON_HEADERS}{extra_headers}Connection: close\r\n\r\n",
+         {COMMON_HEADERS}{policy}{extra_headers}Connection: close\r\n\r\n",
         reason(status),
         body.len()
     );
@@ -950,6 +1041,17 @@ async fn serve_connection(mut stream: TcpStream, shared: &Shared) -> io::Result<
         Routed::Body { content_type, body } => {
             write_response(&mut stream, 200, content_type, "", body).await
         }
+        Routed::Deck(deck) => {
+            write_response_under(
+                &mut stream,
+                200,
+                "text/html; charset=utf-8",
+                "",
+                deck.as_bytes(),
+                DECK_POLICY,
+            )
+            .await
+        }
         Routed::Redirect(location) => {
             let extra = format!("Location: {location}\r\n");
             write_response(&mut stream, 301, "text/plain", &extra, b"").await
@@ -965,6 +1067,14 @@ async fn serve_connection(mut stream: TcpStream, shared: &Shared) -> io::Result<
             .await
         }
         Routed::File(path) => match read_workspace_file(shared, &path).await {
+            Some((content_type, body)) => {
+                write_response(&mut stream, 200, content_type, "", &body).await
+            }
+            None => {
+                write_response(&mut stream, 404, "text/plain", "", reason(404).as_bytes()).await
+            }
+        },
+        Routed::Asset(path) => match read_deck_asset(shared, &path).await {
             Some((content_type, body)) => {
                 write_response(&mut stream, 200, content_type, "", &body).await
             }
@@ -1046,8 +1156,8 @@ fn percent_decode(text: &str) -> Option<String> {
     String::from_utf8(decoded).ok()
 }
 
-/// The content type for a file name, by extension. Only images the browser
-/// shows have one; the route serves nothing else.
+/// The content type for a file name, by extension. Only images and the
+/// videos a deck plays have one; the route serves nothing else.
 fn content_type_of(path: &Path) -> Option<&'static str> {
     let extension = path
         .extension()
@@ -1061,7 +1171,34 @@ fn content_type_of(path: &Path) -> Option<&'static str> {
         Some("avif") => Some("image/avif"),
         Some("bmp") => Some("image/bmp"),
         Some("ico") => Some("image/x-icon"),
+        Some("mp4") => Some("video/mp4"),
+        Some("webm") => Some("video/webm"),
+        Some("ogv") => Some("video/ogg"),
         _ => None,
+    }
+}
+
+/// `deck` with [`DECK_SCRIPTS`] at its end: after the converter's tables
+/// behind `</html>` (file table, deck notice), which the browser parses into
+/// the body in order, so the deck page finds them when it runs.
+fn with_deck_scripts(deck: &str) -> String {
+    format!("{deck}{DECK_SCRIPTS}")
+}
+
+/// The content type of a deck asset, by extension: what reveal.js, a theme
+/// and docinfo load. Other files are not served.
+fn asset_content_type_of(path: &Path) -> Option<&'static str> {
+    let extension = path
+        .extension()
+        .map(|extension| extension.to_string_lossy().to_ascii_lowercase());
+    match extension.as_deref() {
+        Some("css") => Some("text/css; charset=utf-8"),
+        Some("js" | "mjs") => Some("text/javascript; charset=utf-8"),
+        Some("woff") => Some("font/woff"),
+        Some("woff2") => Some("font/woff2"),
+        Some("ttf") => Some("font/ttf"),
+        Some("otf") => Some("font/otf"),
+        _ => content_type_of(path),
     }
 }
 
@@ -1145,6 +1282,26 @@ fn split_generated_list(html: &str) -> (&str, Vec<String>) {
     (&html[..start], images)
 }
 
+/// Opening tag of the list of deck assets, which sits right before the
+/// generated-image list, or before the image list without one.
+const DECK_ASSETS_OPEN: &str = r#"<script type="application/json" id="adoc-deck-assets">"#;
+
+/// Cut the list of deck assets off the end of `html`, which no longer holds
+/// the image lists: the HTML without it, and the absolute paths it names.
+fn split_deck_assets(html: &str) -> (&str, Vec<PathBuf>) {
+    let Some((start, json, rest)) = last_json_script(html, DECK_ASSETS_OPEN) else {
+        return (html, Vec::new());
+    };
+    if rest != IMAGE_LIST_REST {
+        return (html, Vec::new());
+    }
+    let assets = serde_json::from_str(json).unwrap_or_else(|error| {
+        tracing::warn!(%error, "preview deck asset list is malformed; serving none");
+        Vec::new()
+    });
+    (&html[..start], assets)
+}
+
 /// The canonical path of `relative` below the canonical `root`, if it names
 /// an existing path inside it. `relative` must be plain names only: no `..`,
 /// no absolute path.
@@ -1166,7 +1323,7 @@ fn canonical_inside(root: &Path, relative: &str) -> Option<PathBuf> {
 ///
 /// The request path is resolved like the listed ones: plain names only, then
 /// canonical, with symlinks resolved. It is served only if that canonical
-/// path is in the allowlist and itself has an image extension, so a symlink
+/// path is in the allowlist and itself has an image or video extension, so a symlink
 /// named `logo.png` that points at another kind of file is not an image.
 async fn read_workspace_file(shared: &Shared, encoded: &str) -> Option<(&'static str, Vec<u8>)> {
     let relative = percent_decode(encoded)?;
@@ -1192,6 +1349,40 @@ async fn read_workspace_file(shared: &Shared, encoded: &str) -> Option<(&'static
     .await
     .ok()?
     .map(|body| (content_type, body))
+}
+
+/// The deck asset at `encoded` (`<index>/<percent-encoded path>`) and its
+/// content type, or `None` if the deck on show does not name it.
+///
+/// Below a listed folder the path is resolved like a workspace file: plain
+/// names only, then canonical, and served only if it stays inside that
+/// folder, so `..` and symlinks lead nowhere else. A listed file is served
+/// by its own name only.
+async fn read_deck_asset(shared: &Shared, encoded: &str) -> Option<(&'static str, Vec<u8>)> {
+    let (index, encoded) = encoded.split_once('/')?;
+    let relative = percent_decode(encoded)?;
+    let asset = shared
+        .deck_assets
+        .lock()
+        .get(index.parse::<usize>().ok()?)?
+        .clone()?;
+    tokio::task::spawn_blocking(move || {
+        let path = if asset.is_dir() {
+            canonical_inside(&asset, &relative)?
+        } else if asset.file_name()? == relative.as_str() {
+            asset
+        } else {
+            return None;
+        };
+        let content_type = asset_content_type_of(&path)?;
+        path.metadata()
+            .ok()?
+            .is_file()
+            .then(|| std::fs::read(&path).ok())?
+            .map(|body| (content_type, body))
+    })
+    .await
+    .ok()?
 }
 
 /// The generated image the document names as `relative`, if the converter
@@ -1229,7 +1420,7 @@ async fn write_events(stream: &mut TcpStream, events: &[Event]) -> io::Result<()
 /// The event stream: the current state first, then every new event.
 async fn serve_events(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
     let head = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n{COMMON_HEADERS}\
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n{COMMON_HEADERS}{PAGE_POLICY}\
          Connection: close\r\n\r\n"
     );
     stream.write_all(head.as_bytes()).await?;
@@ -1260,7 +1451,7 @@ async fn serve_events(mut stream: TcpStream, shared: &Shared) -> io::Result<()> 
 #[cfg(test)]
 pub(crate) mod testing {
     use super::*;
-    use crate::preview_converter::{ConvertError, TocInstruction};
+    use crate::preview_converter::{ConvertError, DeckInstruction, TocInstruction};
 
     /// Converts to `<p>` plus the request text, without Ruby. Every line
     /// `src:<path>` of the text is an included file, listed in the file
@@ -1370,6 +1561,50 @@ pub(crate) mod testing {
                     format!("\n<script type=\"application/json\" id=\"adoc-toc\">{json}</script>\n")
                 });
             Ok(format!("<p>{}</p>{report}", request.text))
+        }
+    }
+
+    /// Renders decks: a request that wants one becomes a standalone page
+    /// with the request text in its slides, else `<p>` plus the text. Every
+    /// line `asset:<path>` of the text is an asset folder or file the deck
+    /// names, listed as Ruby's postprocessor lists them, and `img:<path>`
+    /// an image, as for [`ImageConverter`]. Each request's deck instruction
+    /// is kept in `seen`.
+    #[derive(Default, Clone)]
+    pub(crate) struct DeckConverter {
+        pub(crate) seen: Arc<Mutex<Vec<DeckInstruction>>>,
+    }
+
+    impl Convert for DeckConverter {
+        async fn convert(&self, request: &ConvertRequest) -> Result<String, ConvertError> {
+            self.seen.lock().push(request.deck);
+            let listed = |prefix: &str| -> Vec<&str> {
+                request
+                    .text
+                    .lines()
+                    .filter_map(|line| line.strip_prefix(prefix))
+                    .collect()
+            };
+            let images = format!(
+                "<script type=\"application/json\" id=\"adoc-image-files\">{}</script>\n",
+                serde_json::to_string(&listed("img:")).unwrap()
+            );
+            if !request.deck.wants_deck() {
+                return Ok(format!("<p>{}</p>\n{images}", request.text));
+            }
+            Ok(format!(
+                "<!DOCTYPE html>\n<html><head></head><body>\
+                 <div class=\"reveal\"><div class=\"slides\"><section>{}</section></div></div>\
+                 <script>Reveal.initialize({{}});</script>\n</body>\n</html>\n\
+                 <script type=\"application/json\" id=\"adoc-source-files\">[]</script>\n\
+                 <script type=\"application/json\" id=\"adoc-deck-assets\">{}</script>\n{images}",
+                request.text,
+                serde_json::to_string(&listed("asset:")).unwrap()
+            ))
+        }
+
+        fn renders_decks(&self) -> bool {
+            true
         }
     }
 
@@ -1522,10 +1757,10 @@ pub(crate) mod testing {
 mod tests {
     use super::testing::{
         address, get, get_bytes, post, request, start, start_with, start_with_images,
-        DiagramConverter, Stream, TocConverter,
+        DeckConverter, DiagramConverter, Stream, TocConverter,
     };
     use super::*;
-    use crate::preview_converter::{TocInstruction, TocPosition};
+    use crate::preview_converter::{DeckInstruction, TocInstruction, TocPosition};
 
     fn status_line(response: &str) -> &str {
         response.lines().next().unwrap_or_default()
@@ -1608,8 +1843,395 @@ mod tests {
             attributes: Vec::new(),
             overlay: Vec::new(),
             toc: None,
+            deck: DeckInstruction::default(),
         });
         stream.until(&format!("done{tag}</p>")).await;
+    }
+
+    #[tokio::test]
+    async fn a_deck_that_falls_back_to_the_page_tells_the_page_why() {
+        let preview = start().await;
+        let (port, token) = address(&preview);
+        let mut stream = Stream::open(port, &token).await;
+        preview.request_convert(ConvertRequest {
+            file: PathBuf::from("/deck.adoc"),
+            text: "slides".to_owned(),
+            attributes: Vec::new(),
+            overlay: Vec::new(),
+            toc: None,
+            deck: DeckInstruction { detected: true },
+        });
+        let all = stream.until("asciidoctor-revealjs gem").await;
+        assert!(all.contains(r#"{"deck":false,"#), "{all}");
+        assert!(all.contains(r#""notice":"The deck view needs"#), "{all}");
+    }
+
+    #[tokio::test]
+    async fn a_page_event_carries_no_notice() {
+        let preview = start().await;
+        let (port, token) = address(&preview);
+        let mut stream = Stream::open(port, &token).await;
+        preview.request_convert(ConvertRequest {
+            file: PathBuf::from("/doc.adoc"),
+            text: "text".to_owned(),
+            attributes: Vec::new(),
+            overlay: Vec::new(),
+            toc: None,
+            deck: DeckInstruction::default(),
+        });
+        let all = stream.until(r#""lineCount":1}"#).await;
+        assert!(all.contains(r#"{"deck":false,"#), "{all}");
+        assert!(!all.contains("notice"), "{all}");
+    }
+
+    const DECK: DeckInstruction = DeckInstruction { detected: true };
+
+    /// A preview with [`DeckConverter`], serving from below `root`.
+    async fn start_decks(root: Option<PathBuf>) -> Preview {
+        Preview::start(
+            DeckConverter::default(),
+            Duration::from_millis(10),
+            "body{}".to_owned(),
+            root,
+        )
+        .await
+        .unwrap()
+    }
+
+    /// Convert `text` of `/deck.adoc` as `deck` says and wait for its html
+    /// event, which `text` marks by its last line.
+    async fn show_deck(preview: &Preview, stream: &mut Stream, text: &str, deck: DeckInstruction) {
+        preview.request_convert(ConvertRequest {
+            file: PathBuf::from("/deck.adoc"),
+            text: text.to_owned(),
+            attributes: Vec::new(),
+            overlay: Vec::new(),
+            toc: None,
+            deck,
+        });
+        let last = text.lines().last().unwrap();
+        stream.until(last).await;
+    }
+
+    #[tokio::test]
+    async fn the_page_url_serves_the_latest_deck_with_the_deck_scripts() {
+        let preview = start_decks(None).await;
+        let (port, token) = address(&preview);
+        let host = format!("127.0.0.1:{port}");
+        let mut stream = Stream::open(port, &token).await;
+        show_deck(&preview, &mut stream, "first", DECK).await;
+        show_deck(&preview, &mut stream, "second", DECK).await;
+        let response = get(port, &format!("/{token}/"), &host).await;
+        assert!(status_line(&response).contains("200"), "{response}");
+        assert!(response.contains("<section>second</section>"), "{response}");
+        assert!(!response.contains("first"), "{response}");
+        assert!(!response.contains("Follow cursor"), "{response}");
+        // Last: after reveal.js, its initialisation and the converter's
+        // tables behind `</html>`, which the deck page reads as it runs.
+        assert!(
+            response.ends_with(
+                "<script type=\"application/json\" id=\"adoc-source-files\">[]</script>\n\
+                 <script src=\"scroll-map.js\"></script>\n<script src=\"page-sync.js\"></script>\n\
+                 <script src=\"deck-map.js\"></script>\n<script src=\"deck-page.js\"></script>\n"
+            ),
+            "{response}"
+        );
+        assert!(!response.contains("adoc-deck-assets"), "{response}");
+        assert!(!response.contains("adoc-image-files"), "{response}");
+    }
+
+    #[tokio::test]
+    async fn the_page_url_serves_the_page_before_a_deck_and_after_one() {
+        let preview = start_decks(None).await;
+        let (port, token) = address(&preview);
+        let host = format!("127.0.0.1:{port}");
+        let response = get(port, &format!("/{token}/"), &host).await;
+        assert!(response.contains("Follow cursor"), "{response}");
+        let mut stream = Stream::open(port, &token).await;
+        show_deck(&preview, &mut stream, "slides", DECK).await;
+        show_deck(&preview, &mut stream, "page", DeckInstruction::default()).await;
+        let response = get(port, &format!("/{token}/"), &host).await;
+        assert!(response.contains("Follow cursor"), "{response}");
+        assert!(!response.contains("slides"), "{response}");
+    }
+
+    #[tokio::test]
+    async fn the_page_offers_no_deck_view() {
+        // The header decides between page and deck: a document is no deck.
+        let preview = start().await;
+        let (port, token) = address(&preview);
+        let response = get(port, &format!("/{token}/"), &format!("127.0.0.1:{port}")).await;
+        assert!(response.contains("Follow cursor"), "{response}");
+        assert!(!response.contains("deck-mode"), "{response}");
+    }
+
+    /// A workspace `ws` beside the deck's assets: `reveal.js/`, `theme/`
+    /// with `custom.css` and `other.css`, and `secret.js`, which the deck
+    /// does not name.
+    fn deck_workspace() -> (tempfile::TempDir, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let outer = tmp.path().canonicalize().unwrap();
+        std::fs::create_dir_all(outer.join("ws")).unwrap();
+        std::fs::create_dir_all(outer.join("reveal.js/dist/theme")).unwrap();
+        std::fs::create_dir_all(outer.join("theme")).unwrap();
+        std::fs::write(outer.join("reveal.js/dist/reveal.js"), "var Reveal").unwrap();
+        std::fs::write(outer.join("reveal.js/dist/theme/white.css"), "theme{}").unwrap();
+        std::fs::write(outer.join("reveal.js/dist/fa.woff2"), b"font").unwrap();
+        std::fs::write(outer.join("reveal.js/README.md"), "readme").unwrap();
+        std::fs::write(outer.join("theme/custom.css"), "custom{}").unwrap();
+        std::fs::write(outer.join("theme/other.css"), "other{}").unwrap();
+        std::fs::write(outer.join("secret.js"), "secret").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outer.join("secret.js"), outer.join("reveal.js/link.js"))
+            .unwrap();
+        (tmp, outer)
+    }
+
+    /// The deck text that names `reveal.js/` and `theme/custom.css` of
+    /// `outer` as assets 0 and 1.
+    fn deck_with_assets(outer: &Path, tag: &str) -> String {
+        format!(
+            "asset:{}\nasset:{}\n{tag}",
+            outer.join("reveal.js").display(),
+            outer.join("theme/custom.css").display()
+        )
+    }
+
+    #[tokio::test]
+    async fn deck_assets_are_served_also_from_outside_the_root() {
+        let (_tmp, outer) = deck_workspace();
+        let preview = start_decks(Some(outer.join("ws"))).await;
+        let (port, token) = address(&preview);
+        let mut stream = Stream::open(port, &token).await;
+        show_deck(
+            &preview,
+            &mut stream,
+            &deck_with_assets(&outer, "done"),
+            DECK,
+        )
+        .await;
+        let host = format!("127.0.0.1:{port}");
+        for (path, content_type, body) in [
+            ("0/dist/reveal.js", "text/javascript", "var Reveal"),
+            ("0/dist/theme/white.css", "text/css", "theme{}"),
+            ("0/dist/fa.woff2", "font/woff2", "font"),
+            ("1/custom.css", "text/css", "custom{}"),
+        ] {
+            let response = get(port, &format!("/{token}/assets/{path}"), &host).await;
+            assert!(status_line(&response).contains("200"), "{path}: {response}");
+            assert!(
+                response.contains(&format!("Content-Type: {content_type}")),
+                "{path}: {response}"
+            );
+            assert!(response.ends_with(body), "{path}: {response}");
+        }
+    }
+
+    #[tokio::test]
+    async fn no_other_path_outside_the_root_is_served_as_a_deck_asset() {
+        let (_tmp, outer) = deck_workspace();
+        let preview = start_decks(Some(outer.join("ws"))).await;
+        let (port, token) = address(&preview);
+        let mut stream = Stream::open(port, &token).await;
+        show_deck(
+            &preview,
+            &mut stream,
+            &deck_with_assets(&outer, "done"),
+            DECK,
+        )
+        .await;
+        let host = format!("127.0.0.1:{port}");
+        for path in [
+            "0/../secret.js",
+            "0/%2e%2e/secret.js",
+            "0/dist/../../secret.js",
+            "0/link.js",
+            "0/README.md",
+            "0/dist",
+            "0/",
+            "1/../other.css",
+            "1/other.css",
+            "1/",
+            "2/custom.css",
+            "x/custom.css",
+            "0",
+            "../secret.js",
+        ] {
+            let response = get(port, &format!("/{token}/assets/{path}"), &host).await;
+            assert!(status_line(&response).contains("404"), "{path}: {response}");
+            assert!(!response.contains("secret"), "{path}: {response}");
+        }
+        for path in ["../secret.js", "../reveal.js/dist/reveal.js"] {
+            let response = get(port, &format!("/{token}/files/{path}"), &host).await;
+            assert!(status_line(&response).contains("404"), "{path}: {response}");
+        }
+    }
+
+    #[tokio::test]
+    async fn deck_assets_are_gone_once_the_page_is_shown() {
+        let (_tmp, outer) = deck_workspace();
+        let preview = start_decks(Some(outer.join("ws"))).await;
+        let (port, token) = address(&preview);
+        let mut stream = Stream::open(port, &token).await;
+        show_deck(
+            &preview,
+            &mut stream,
+            &deck_with_assets(&outer, "shown"),
+            DECK,
+        )
+        .await;
+        let text = deck_with_assets(&outer, "page");
+        show_deck(&preview, &mut stream, &text, DeckInstruction::default()).await;
+        let host = format!("127.0.0.1:{port}");
+        let response = get(port, &format!("/{token}/assets/1/custom.css"), &host).await;
+        assert!(status_line(&response).contains("404"), "{response}");
+    }
+
+    #[tokio::test]
+    async fn a_converted_deck_gets_its_assets_and_media_from_the_server() {
+        if !crate::test_support::gem_available("asciidoctor-revealjs") {
+            return;
+        }
+        let tmp = crate::test_support::fixture_copy("deck_assets");
+        let outer = tmp.path().canonicalize().unwrap();
+        let root = outer.join("ws");
+        let mut converter = preview_converter::AsciidoctorConverter::new()
+            .unwrap()
+            .with_root(root.clone());
+        assert!(converter.enable_gems(false).await.unwrap().decks);
+        let preview = Preview::start(
+            converter,
+            Duration::from_millis(10),
+            "body{}".to_owned(),
+            Some(root.clone()),
+        )
+        .await
+        .unwrap();
+        let (port, token) = address(&preview);
+        let mut stream = Stream::open(port, &token).await;
+        let file = root.join("deck.adoc");
+        preview.request_convert(ConvertRequest {
+            text: std::fs::read_to_string(&file).unwrap(),
+            file,
+            attributes: Vec::new(),
+            overlay: Vec::new(),
+            toc: None,
+            deck: DECK,
+        });
+        stream.until(r#""deck":true"#).await;
+        let host = format!("127.0.0.1:{port}");
+        let page = get(port, &format!("/{token}/"), &host).await;
+        assert!(
+            page.contains(r#"href="assets/0/dist/reveal.css""#),
+            "{page}"
+        );
+        for (path, body) in [
+            ("assets/0/dist/reveal.js", "var Reveal\n"),
+            ("assets/0/dist/theme/white.css", "white{}\n"),
+            ("assets/1/custom.css", "custom{}\n"),
+            ("assets/2/deck.js", "var deck\n"),
+            ("assets/0/dist/logo.png", "logo\n"),
+            ("files/images/bg.png", "bg\n"),
+            ("files/media/clip.mp4", "clip\n"),
+        ] {
+            let response = get(port, &format!("/{token}/{path}"), &host).await;
+            assert!(status_line(&response).contains("200"), "{path}: {response}");
+            assert!(response.ends_with(body), "{path}: {response}");
+        }
+        for path in [
+            "assets/0/../secret.txt",
+            "assets/2/../secret.txt",
+            "files/../secret.txt",
+            "assets/2/docinfo-revealjs.html",
+        ] {
+            let response = get(port, &format!("/{token}/{path}"), &host).await;
+            assert!(status_line(&response).contains("404"), "{path}: {response}");
+        }
+    }
+
+    #[tokio::test]
+    async fn listed_slide_videos_are_served_with_their_type() {
+        let (_tmp, root) = image_workspace();
+        std::fs::create_dir_all(root.join("media")).unwrap();
+        for name in ["clip.mp4", "clip.webm", "clip.ogv"] {
+            std::fs::write(root.join("media").join(name), "video").unwrap();
+        }
+        let preview = start_with_images(root).await;
+        let (port, token) = address(&preview);
+        let mut stream = Stream::open(port, &token).await;
+        let listed = ["media/clip.mp4", "media/clip.webm", "media/clip.ogv"];
+        show(&preview, &mut stream, &listed, "1").await;
+        for (path, content_type) in [
+            ("media/clip.mp4", "video/mp4"),
+            ("media/clip.webm", "video/webm"),
+            ("media/clip.ogv", "video/ogg"),
+        ] {
+            let (head, body) = get_bytes(
+                port,
+                &format!("/{token}/files/{path}"),
+                &format!("127.0.0.1:{port}"),
+            )
+            .await;
+            assert!(status_line(&head).contains("200"), "{path}: {head}");
+            assert!(
+                head.contains(&format!("Content-Type: {content_type}\r\n")),
+                "{path}: {head}"
+            );
+            assert_eq!(body, b"video");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_deck_event_says_it_is_a_deck() {
+        let preview = start_decks(None).await;
+        let (port, token) = address(&preview);
+        let mut stream = Stream::open(port, &token).await;
+        show_deck(&preview, &mut stream, "slides", DECK).await;
+        let all = stream.until(r#""lineCount":1}"#).await;
+        assert!(all.contains(r#"{"deck":true,"#), "{all}");
+        assert!(!all.contains("notice"), "{all}");
+    }
+
+    #[tokio::test]
+    async fn deck_responses_allow_inline_scripts_and_the_cdn_and_pages_do_not() {
+        let preview = start_decks(None).await;
+        let (port, token) = address(&preview);
+        let host = format!("127.0.0.1:{port}");
+        let page = get(port, &format!("/{token}/"), &host).await;
+        assert!(
+            page.contains("Content-Security-Policy: default-src 'none'; script-src 'self'; "),
+            "{page}"
+        );
+        let mut stream = Stream::open(port, &token).await;
+        show_deck(&preview, &mut stream, "slides", DECK).await;
+        let deck = get(port, &format!("/{token}/"), &host).await;
+        // cdnjs for the converter's CDN assets, jsDelivr for the reveal.js
+        // fallback; `data:` for inline theme stylesheets and fonts.
+        let cdn = "https://cdnjs.cloudflare.com https://cdn.jsdelivr.net";
+        for directive in [
+            format!("script-src 'self' 'unsafe-inline' {cdn};"),
+            format!("style-src 'self' 'unsafe-inline' data: {cdn};"),
+            format!("font-src 'self' data: {cdn};"),
+            // Embedded videos (YouTube, Vimeo) and iframe backgrounds.
+            "frame-src 'self' https:;".to_owned(),
+        ] {
+            assert!(deck.contains(&directive), "{directive}: {deck}");
+        }
+        assert_eq!(
+            deck.matches("Content-Security-Policy:").count(),
+            1,
+            "{deck}"
+        );
+        // The page's own scripts keep the page policy.
+        let script = get(port, &format!("/{token}/deck-page.js"), &host).await;
+        assert!(status_line(&script).contains("200"), "{script}");
+        assert!(
+            script.contains("Content-Security-Policy: default-src 'none'; script-src 'self'; "),
+            "{script}"
+        );
+        show_deck(&preview, &mut stream, "page", DeckInstruction::default()).await;
+        let page = get(port, &format!("/{token}/"), &host).await;
+        assert!(!page.contains("unsafe-inline' https"), "{page}");
     }
 
     #[tokio::test]
@@ -1838,6 +2460,7 @@ mod tests {
             attributes: Vec::new(),
             overlay: Vec::new(),
             toc: None,
+            deck: DeckInstruction::default(),
         });
         stream.until("event: convert-error").await;
         assert!(file_status(port, &token, "images/pic.png")
@@ -2051,6 +2674,7 @@ mod tests {
             attributes: Vec::new(),
             overlay: Vec::new(),
             toc: None,
+            deck: DeckInstruction::default(),
         });
         let all = stream.until(r#""lineCount":3}"#).await;
         assert!(all.contains("event: html"), "{all}");
@@ -2088,6 +2712,7 @@ mod tests {
             attributes: Vec::new(),
             overlay: Vec::new(),
             toc: None,
+            deck: DeckInstruction::default(),
         });
         first.until("</p>").await;
         preview.set_cursor(Path::new("/doc.adoc"), 4);
@@ -2118,6 +2743,7 @@ mod tests {
             attributes: Vec::new(),
             overlay: Vec::new(),
             toc: None,
+            deck: DeckInstruction::default(),
         });
         stream.until("shown</p>").await;
         actions
@@ -2586,6 +3212,7 @@ mod tests {
             attributes: Vec::new(),
             overlay: Vec::new(),
             toc: auto(),
+            deck: DeckInstruction::default(),
         });
         stream.until(&format!("{tag}</p>")).await;
     }
@@ -2650,6 +3277,7 @@ mod tests {
             attributes: Vec::new(),
             overlay: Vec::new(),
             toc: off,
+            deck: DeckInstruction::default(),
         });
         stream.until("off</p>").await;
         assert_eq!(seen.lock()[1], off);
@@ -2672,6 +3300,7 @@ mod tests {
             attributes: Vec::new(),
             overlay: Vec::new(),
             toc: auto(),
+            deck: DeckInstruction::default(),
         });
         started.notified().await;
         // The switch comes while that conversion runs; it finishes after.

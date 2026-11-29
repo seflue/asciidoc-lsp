@@ -137,7 +137,30 @@ pub struct ConvertRequest {
     pub overlay: Vec<(PathBuf, String)>,
     /// How the preview overrides `toc`; `None` leaves it to the document.
     pub toc: Option<TocInstruction>,
+    /// Whether to render the document as a reveal.js deck.
+    pub deck: DeckInstruction,
 }
+
+/// What decides the backend of a conversion: whether the document is a
+/// deck (`asciidoc_core::revealjs::is_deck_document`). A deck shows only as
+/// a deck, a document only as a page.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DeckInstruction {
+    /// The document sets a `revealjs_*` attribute in its header.
+    pub detected: bool,
+}
+
+impl DeckInstruction {
+    /// Whether the conversion should be a deck, given the gem loads.
+    #[must_use]
+    pub fn wants_deck(self) -> bool {
+        self.detected
+    }
+}
+
+/// What the page shows when a deck is wanted but the gem does not load.
+const DECK_UNAVAILABLE: &str = "The deck view needs the asciidoctor-revealjs gem \
+     (install it with `gem install asciidoctor-revealjs`); showing the document view";
 
 /// The preview's choice for the table of contents.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -196,9 +219,15 @@ pub struct ConvertOutcome {
     pub generation: u64,
     /// The document the request named.
     pub file: PathBuf,
-    /// The embedded HTML, with `data-line-N` / `data-src-K` classes and the
-    /// file table in `<script id="adoc-source-files">`, or why not.
+    /// The embedded HTML, or the standalone reveal.js page when [`Self::deck`]
+    /// holds, with `data-line-N` / `data-src-K` classes and the file table in
+    /// `<script id="adoc-source-files">`, or why not.
     pub result: Result<String, ConvertError>,
+    /// Whether the run rendered a deck.
+    pub deck: bool,
+    /// A note for the page: a deck was wanted, but the run rendered the
+    /// document page because the asciidoctor-revealjs gem does not load.
+    pub notice: Option<String>,
     /// Where the run left generated images, see [`Convert::generated_images`].
     pub generated_images: Option<PathBuf>,
     /// The diagrams the run failed to render, see
@@ -233,6 +262,12 @@ pub trait Convert: Send + Sync + 'static {
     /// what the run logged; a second call finds none.
     fn take_render_errors(&self, _file: &Path) -> Vec<RenderError> {
         Vec::new()
+    }
+
+    /// Whether a request that wants a deck gets one; without, it gets the
+    /// document page.
+    fn renders_decks(&self) -> bool {
+        false
     }
 }
 
@@ -323,8 +358,12 @@ async fn run<C: Convert>(
             carried = Some(newer);
             continue;
         }
+        let wanted = request.deck.wants_deck();
+        let deck = wanted && converter.renders_decks();
         let outcome = ConvertOutcome {
             generation,
+            deck,
+            notice: (wanted && !deck).then(|| DECK_UNAVAILABLE.to_owned()),
             generated_images: converter.generated_images(&request.file),
             render_errors: converter.take_render_errors(&request.file),
             file: request.file,
@@ -446,14 +485,25 @@ impl Drop for DiagramOutput {
     }
 }
 
+/// Which gems [`AsciidoctorConverter::enable_gems`] enabled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GemsLoaded {
+    /// asciidoctor-diagram, when it was wanted.
+    pub diagrams: bool,
+    /// asciidoctor-revealjs.
+    pub decks: bool,
+}
+
 /// Converts with the `asciidoctor` executable.
 #[derive(Debug)]
 pub struct AsciidoctorConverter {
     program: String,
     extension: PrivateFile,
     root: Option<PathBuf>,
-    /// Set once [`Self::enable_diagrams`] found asciidoctor-diagram.
+    /// Set once [`Self::enable_gems`] found asciidoctor-diagram.
     diagrams: Option<DiagramOutput>,
+    /// Set once [`Self::enable_gems`] found asciidoctor-revealjs.
+    decks: bool,
     /// What the last run of each document logged as render errors, until
     /// [`Convert::take_render_errors`] takes it.
     render_errors: std::sync::Mutex<std::collections::HashMap<PathBuf, Vec<RenderError>>>,
@@ -478,6 +528,7 @@ impl AsciidoctorConverter {
             extension: PrivateFile::write("sourceline.rb", EXTENSION)?,
             root: None,
             diagrams: None,
+            decks: false,
             render_errors: std::sync::Mutex::new(std::collections::HashMap::new()),
         })
     }
@@ -490,28 +541,39 @@ impl AsciidoctorConverter {
         self
     }
 
-    /// Render diagrams from now on, if the asciidoctor-diagram gem loads.
-    /// Returns whether it does. `--version` returns before `-r` is
+    /// Whether Asciidoctor loads `gem`. `--version` returns before `-r` is
     /// evaluated, so the probe converts an empty document instead.
-    ///
-    /// # Errors
-    /// [`ConvertError::Io`] if the output folder cannot be made.
-    pub async fn enable_diagrams(&mut self) -> Result<bool, ConvertError> {
-        let loadable = Command::new(&self.program)
-            .args(["-r", "asciidoctor-diagram", "-o", "-", "-"])
+    async fn loads(&self, gem: &str) -> bool {
+        Command::new(&self.program)
+            .args(["-r", gem, "-o", "-", "-"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .kill_on_drop(true)
             .status()
             .await
-            .is_ok_and(|status| status.success());
-        if loadable {
+            .is_ok_and(|status| status.success())
+    }
+
+    /// Render diagrams from now on if `diagrams` and the asciidoctor-diagram
+    /// gem loads, and render requests that want a deck as decks if the
+    /// asciidoctor-revealjs gem loads. Both probes run at once. Returns which
+    /// gems it enabled.
+    ///
+    /// # Errors
+    /// [`ConvertError::Io`] if the diagram output folder cannot be made.
+    pub async fn enable_gems(&mut self, diagrams: bool) -> Result<GemsLoaded, ConvertError> {
+        let (diagrams, decks) = tokio::join!(
+            async { diagrams && self.loads("asciidoctor-diagram").await },
+            self.loads("asciidoctor-revealjs"),
+        );
+        if diagrams {
             self.diagrams = Some(DiagramOutput {
                 dir: private_dir()?,
             });
         }
-        Ok(loadable)
+        self.decks = decks;
+        Ok(GemsLoaded { diagrams, decks })
     }
 
     /// Asciidoctor's default stylesheet, taken from the standalone page of an
@@ -571,8 +633,15 @@ impl AsciidoctorConverter {
                 ))
                 .env(GENERATED_ENV, dir);
         }
+        // A deck is the standalone page: embedded output (`-s`) has no
+        // reveal.js shell, stylesheets or initialisation.
+        if request.deck.wants_deck() && self.decks {
+            command.args(["-r", "asciidoctor-revealjs", "-b", "revealjs"]);
+        } else {
+            command.args(["-s", "-a", "showtitle@"]);
+        }
         command
-            .args(["-s", "-a", "showtitle@", "-B"])
+            .arg("-B")
             .arg(base_dir)
             .arg("-a")
             .arg(format!("docfile={}", request.file.display()));
@@ -666,6 +735,10 @@ impl Convert for AsciidoctorConverter {
         self.diagrams.as_ref().map(|output| output.folder_of(file))
     }
 
+    fn renders_decks(&self) -> bool {
+        self.decks
+    }
+
     fn take_render_errors(&self, file: &Path) -> Vec<RenderError> {
         self.render_errors
             .lock()
@@ -743,6 +816,7 @@ mod tests {
             attributes: Vec::new(),
             overlay: Vec::new(),
             toc: None,
+            deck: DeckInstruction::default(),
         }
     }
 
@@ -925,6 +999,7 @@ mod tests {
                 attributes: Vec::new(),
                 overlay: Vec::new(),
                 toc: None,
+                deck: DeckInstruction::default(),
             })
             .await
             .unwrap();
@@ -959,6 +1034,7 @@ mod tests {
                 attributes: Vec::new(),
                 overlay: Vec::new(),
                 toc: None,
+                deck: DeckInstruction::default(),
             })
             .await
             .unwrap();
@@ -1003,6 +1079,7 @@ mod tests {
                 attributes: Vec::new(),
                 overlay: Vec::new(),
                 toc: None,
+                deck: DeckInstruction::default(),
             })
             .await
             .unwrap();
@@ -1044,6 +1121,7 @@ mod tests {
                 attributes: Vec::new(),
                 overlay: Vec::new(),
                 toc: None,
+                deck: DeckInstruction::default(),
             })
             .await
             .unwrap();
@@ -1421,6 +1499,7 @@ mod tests {
                             mode: TocMode::Auto,
                             previous: None,
                         }),
+                        deck: DeckInstruction::default(),
                     })
                     .await
                     .unwrap()
@@ -1584,6 +1663,7 @@ mod tests {
                 attributes: Vec::new(),
                 overlay: Vec::new(),
                 toc: None,
+                deck: DeckInstruction::default(),
             })
             .await
             .unwrap()
@@ -1605,7 +1685,7 @@ mod tests {
         let root = dir.canonicalize().unwrap();
         let mut converter = AsciidoctorConverter::new().unwrap().with_root(root.clone());
         if diagrams {
-            assert!(converter.enable_diagrams().await.unwrap());
+            assert!(converter.enable_gems(true).await.unwrap().diagrams);
         }
         let file = root.join(name);
         let html = converter
@@ -1615,6 +1695,7 @@ mod tests {
                 attributes: Vec::new(),
                 overlay: Vec::new(),
                 toc: None,
+                deck: DeckInstruction::default(),
             })
             .await
             .unwrap();
@@ -1714,7 +1795,7 @@ mod tests {
         let tmp = crate::test_support::fixture_copy("diagram_blocks");
         let root = tmp.path().canonicalize().unwrap();
         let mut converter = AsciidoctorConverter::new().unwrap().with_root(root.clone());
-        assert!(converter.enable_diagrams().await.unwrap());
+        assert!(converter.enable_gems(true).await.unwrap().diagrams);
         let file = root.join("image.adoc");
         let original = std::fs::read_to_string(&file).unwrap();
         let src_for = |text: String| {
@@ -1724,6 +1805,7 @@ mod tests {
                 attributes: Vec::new(),
                 overlay: Vec::new(),
                 toc: None,
+                deck: DeckInstruction::default(),
             };
             let converter = &converter;
             async move {
@@ -1822,6 +1904,7 @@ mod tests {
             attributes: Vec::new(),
             overlay: Vec::new(),
             toc: None,
+            deck: DeckInstruction::default(),
         };
         converter.convert(&request).await.unwrap();
         assert_eq!(std::fs::read_to_string(&calls).unwrap().lines().count(), 1);
@@ -1984,7 +2067,7 @@ mod tests {
         let mut converter = AsciidoctorConverter::with_program(program.to_str().unwrap())
             .unwrap()
             .with_root(root.clone());
-        assert!(!converter.enable_diagrams().await.unwrap());
+        assert!(!converter.enable_gems(true).await.unwrap().diagrams);
         let file = root.join("inline.adoc");
         let html = converter
             .convert(&ConvertRequest {
@@ -1993,6 +2076,7 @@ mod tests {
                 attributes: Vec::new(),
                 overlay: Vec::new(),
                 toc: None,
+                deck: DeckInstruction::default(),
             })
             .await
             .unwrap();
@@ -2127,6 +2211,7 @@ mod tests {
                 attributes: Vec::new(),
                 overlay: Vec::new(),
                 toc: None,
+                deck: DeckInstruction::default(),
             })
             .await
             .unwrap();
@@ -2202,6 +2287,7 @@ mod tests {
                 attributes: Vec::new(),
                 overlay,
                 toc: None,
+                deck: DeckInstruction::default(),
             })
             .await
             .unwrap();
@@ -2233,6 +2319,7 @@ mod tests {
                 attributes: Vec::new(),
                 overlay: overlay_of(&dir, &[("fresh.adoc", "only in the buffer\n")]),
                 toc: None,
+                deck: DeckInstruction::default(),
             })
             .await
             .unwrap();
@@ -2259,6 +2346,7 @@ mod tests {
                 attributes: Vec::new(),
                 overlay: overlay_of(&dir, &[("real/ch.adoc", "unsaved text\n")]),
                 toc: None,
+                deck: DeckInstruction::default(),
             })
             .await
             .unwrap();
@@ -2287,6 +2375,7 @@ mod tests {
                 attributes: Vec::new(),
                 overlay: Vec::new(),
                 toc: None,
+                deck: DeckInstruction::default(),
             })
             .await
             .unwrap();
@@ -2436,5 +2525,388 @@ mod tests {
         let (_, converter) = convert_diagram_doc_in(tmp.path(), "image.adoc", true).await;
         let file = tmp.path().canonicalize().unwrap().join("image.adoc");
         assert!(converter.take_render_errors(&file).is_empty());
+    }
+
+    fn revealjs_available() -> bool {
+        crate::test_support::gem_available("asciidoctor-revealjs")
+    }
+
+    /// The request for `deck.adoc` of the `deck_slides` fixture in `root`.
+    fn deck_request(root: &Path, deck: DeckInstruction) -> ConvertRequest {
+        let file = root.join("deck.adoc");
+        ConvertRequest {
+            text: std::fs::read_to_string(&file).unwrap(),
+            file,
+            attributes: Vec::new(),
+            overlay: Vec::new(),
+            toc: None,
+            deck,
+        }
+    }
+
+    /// The outcome of one run of `converter` on `request`, through the worker.
+    async fn outcome_of<C: Convert>(converter: C, request: ConvertRequest) -> ConvertOutcome {
+        let (handle, mut outcomes) = spawn(converter, Duration::from_millis(1));
+        handle.request(request);
+        tokio::time::timeout(Duration::from_secs(30), outcomes.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    /// A deck converter for `root`, with the revealjs gem enabled.
+    async fn deck_converter(root: &Path) -> AsciidoctorConverter {
+        let mut converter = AsciidoctorConverter::new()
+            .unwrap()
+            .with_root(root.to_owned());
+        assert!(converter.enable_gems(false).await.unwrap().decks);
+        converter
+    }
+
+    const DETECTED: DeckInstruction = DeckInstruction { detected: true };
+
+    #[tokio::test]
+    async fn test_a_detected_deck_renders_as_a_standalone_reveal_js_page() {
+        if !revealjs_available() {
+            return;
+        }
+        let tmp = crate::test_support::fixture_copy("deck_slides");
+        let root = tmp.path().canonicalize().unwrap();
+        let converter = deck_converter(&root).await;
+        let outcome = outcome_of(converter, deck_request(&root, DETECTED)).await;
+        assert!(outcome.deck);
+        assert_eq!(outcome.notice, None);
+        let html = outcome.result.unwrap();
+        // Standalone: the page shell with reveal.js and its initialisation,
+        // which `-s` would drop.
+        assert!(html.starts_with("<!DOCTYPE html>"), "{html}");
+        assert!(
+            html.contains(r#"<div class="reveal"><div class="slides">"#),
+            "{html}"
+        );
+        assert!(html.contains("Reveal.initialize"), "{html}");
+        // The theme from the included header, in `revealjsdir`.
+        assert!(html.contains("assets/0/dist/theme/white.css"), "{html}");
+        assert!(html.contains(r#"<aside class="notes">"#), "{html}");
+        assert!(html.contains(r#"<li class="fragment">"#), "{html}");
+    }
+
+    #[tokio::test]
+    async fn test_deck_slides_carry_their_source_lines() {
+        if !revealjs_available() {
+            return;
+        }
+        let tmp = crate::test_support::fixture_copy("deck_slides");
+        let root = tmp.path().canonicalize().unwrap();
+        let converter = deck_converter(&root).await;
+        let html = outcome_of(converter, deck_request(&root, DETECTED))
+            .await
+            .result
+            .unwrap();
+        assert!(
+            html.contains(r#"<section id="_first" class="data-line-4">"#),
+            "{html}"
+        );
+        assert!(
+            html.contains(r#"<section id="_second" class="data-line-18">"#),
+            "{html}"
+        );
+        // The vertical slide below `Second`.
+        assert!(
+            html.contains(r#"<section id="_second_down" class="data-line-22">"#),
+            "{html}"
+        );
+        // A slide from an included file, with its file table index.
+        assert!(
+            html.contains(r#"<section id="_third" class="data-src-0 data-line-1">"#),
+            "{html}"
+        );
+        assert!(html.contains("paragraph data-line-6"), "{html}");
+    }
+
+    #[tokio::test]
+    async fn test_deck_list_items_carry_their_source_lines_in_their_text() {
+        if !revealjs_available() {
+            return;
+        }
+        let tmp = crate::test_support::fixture_copy("deck_slides");
+        let root = tmp.path().canonicalize().unwrap();
+        let converter = deck_converter(&root).await;
+        let html = outcome_of(converter, deck_request(&root, DETECTED))
+            .await
+            .result
+            .unwrap();
+        // The converter writes no role on `<li>`: each `%step` item of
+        // lines 9 to 11 carries its line in an empty span instead.
+        for (line, text) in [(9, "one"), (10, "two"), (11, "three")] {
+            let item = format!(
+                r#"<li class="fragment"><p><span class="data-line-{line}"></span>{text}</p>"#
+            );
+            assert!(html.contains(&item), "{item} in {html}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_the_tables_of_the_extension_follow_a_standalone_deck() {
+        if !revealjs_available() {
+            return;
+        }
+        let tmp = crate::test_support::fixture_copy("deck_slides");
+        let root = tmp.path().canonicalize().unwrap();
+        let converter = deck_converter(&root).await;
+        let mut request = deck_request(&root, DETECTED);
+        request.toc = Some(TocInstruction {
+            mode: TocMode::Auto,
+            previous: None,
+        });
+        let html = outcome_of(converter, request).await.result.unwrap();
+        let script = |id: &str| {
+            let open = format!(r#"<script type="application/json" id="{id}">"#);
+            let start = html.find(&open).unwrap_or_else(|| panic!("{id}: {html}")) + open.len();
+            let end = start + html[start..].find("</script>").unwrap();
+            serde_json::from_str::<serde_json::Value>(&html[start..end]).unwrap()
+        };
+        assert_eq!(
+            script("adoc-source-files"),
+            serde_json::json!([
+                root.join("slides/more.adoc").display().to_string(),
+                root.join("header.adoc").display().to_string(),
+            ])
+        );
+        // The header include renders no block, so it comes last.
+        assert_eq!(
+            script("adoc-source-includes"),
+            serde_json::json!([
+                {"parent": null, "line": 2, "file": 1},
+                {"parent": null, "line": 26, "file": 0},
+            ])
+        );
+        assert_eq!(page_title(&html), "Deck Title");
+        assert_eq!(
+            toc_report(&html),
+            serde_json::json!({"position": "off", "docToc": null})
+        );
+        assert!(html.contains(r#"src="files/images/pic.png""#), "{html}");
+        // Still last, where the server looks for it.
+        assert!(
+            html.ends_with(
+                "<script type=\"application/json\" id=\"adoc-image-files\">[\"images/pic.png\"]</script>\n"
+            ),
+            "{html}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_a_deck_without_its_reveal_js_copy_loads_reveal_js_from_the_cdn() {
+        if !revealjs_available() {
+            return;
+        }
+        let tmp = crate::test_support::fixture_copy("deck_assets");
+        let outer = tmp.path().canonicalize().unwrap();
+        std::fs::remove_dir_all(outer.join("reveal.js")).unwrap();
+        let html = deck_assets_outcome(&outer, DETECTED).await.result.unwrap();
+        let cdn = "https://cdn.jsdelivr.net/npm/reveal.js@6.0.2";
+        assert!(
+            html.contains(&format!(r#"<script src="{cdn}/dist/reveal.js"></script>"#)),
+            "{html}"
+        );
+        assert!(!html.contains("assets/0/dist"), "{html}");
+        // The page says why, naming the folder the deck asked for.
+        let notice = html
+            .split(r#"<script type="application/json" id="adoc-deck-notice">"#)
+            .nth(1)
+            .and_then(|rest| rest.split("</script>").next())
+            .unwrap();
+        let notice: String = serde_json::from_str(notice).unwrap();
+        assert!(
+            notice.contains(&outer.join("reveal.js").display().to_string()),
+            "{notice}"
+        );
+        assert!(notice.contains("revealjsdir"), "{notice}");
+        // The remaining assets keep their indices' order without reveal.js.
+        assert!(html.contains(r#"href="assets/0/custom.css""#), "{html}");
+    }
+
+    /// The outcome of `deck.adoc` of the `deck_assets` fixture in `outer`,
+    /// whose workspace root is `outer/ws`, converted as `deck` says.
+    async fn deck_assets_outcome(outer: &Path, deck: DeckInstruction) -> ConvertOutcome {
+        let root = outer.join("ws");
+        outcome_of(deck_converter(&root).await, deck_request(&root, deck)).await
+    }
+
+    #[tokio::test]
+    async fn test_a_deck_links_its_assets_through_the_server_and_lists_them() {
+        if !revealjs_available() {
+            return;
+        }
+        let tmp = crate::test_support::fixture_copy("deck_assets");
+        let outer = tmp.path().canonicalize().unwrap();
+        let html = deck_assets_outcome(&outer, DETECTED).await.result.unwrap();
+        for rewritten in [
+            r#"<link rel="stylesheet" href="assets/0/dist/reset.css">"#,
+            r#"<link rel="stylesheet" href="assets/0/dist/reveal.css">"#,
+            r#"<link rel="stylesheet" href="assets/0/dist/theme/white.css" id="theme">"#,
+            r#"<script src="assets/0/dist/reveal.js"></script>"#,
+            r#"<script src="assets/0/dist/plugin/notes.js"></script>"#,
+            // `customcss` is its own entry, though `docinfodir` holds it.
+            r#"<link rel="stylesheet" href="assets/1/custom.css">"#,
+            // From the docinfo.
+            r#"<link rel="stylesheet" href="assets/2/extra.css">"#,
+            r#"<script src="assets/2/deck.js"></script>"#,
+            // An image outside the root but in an asset folder.
+            r#"<img src="assets/0/dist/logo.png" alt="Logo">"#,
+            // Below the root, the way images go.
+            r#"<section id="_background" class="data-line-9" data-background-image="files/images/bg.png">"#,
+            r#"<section id="_video" class="data-line-14" data-background-video="files/media/clip.mp4">"#,
+            r#"<video src="files/media/clip.mp4""#,
+            // Outside the root and every asset: as written.
+            r#"<a href="../secret.txt">Secret</a>"#,
+        ] {
+            assert!(html.contains(rewritten), "{rewritten}: {html}");
+        }
+        let assets = serde_json::to_string(&[
+            outer.join("reveal.js"),
+            outer.join("theme/custom.css"),
+            outer.join("theme"),
+        ])
+        .unwrap();
+        assert!(
+            html.ends_with(&format!(
+                "<script type=\"application/json\" id=\"adoc-deck-assets\">{assets}</script>\n\
+                 <script type=\"application/json\" id=\"adoc-image-files\">\
+                 [\"images/bg.png\",\"media/clip.mp4\"]</script>\n"
+            )),
+            "{html}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_the_page_of_a_document_names_no_deck_assets() {
+        if !revealjs_available() {
+            return;
+        }
+        let tmp = crate::test_support::fixture_copy("deck_assets");
+        let outer = tmp.path().canonicalize().unwrap();
+        let html = deck_assets_outcome(&outer, DeckInstruction::default())
+            .await
+            .result
+            .unwrap();
+        assert!(!html.contains("adoc-deck-assets"), "{html}");
+        assert!(!html.contains("assets/"), "{html}");
+        assert!(html.contains(r#"<a href="../secret.txt">"#), "{html}");
+        assert!(!html.contains("files/media"), "{html}");
+    }
+
+    #[tokio::test]
+    async fn test_a_deck_renders_its_diagrams() {
+        if !revealjs_available() || !diagrams_available() {
+            return;
+        }
+        let tmp = crate::test_support::fixture_copy("diagram_blocks");
+        let root = tmp.path().canonicalize().unwrap();
+        let mut converter = deck_converter(&root).await;
+        assert!(converter.enable_gems(true).await.unwrap().diagrams);
+        let file = root.join("image.adoc");
+        let request = ConvertRequest {
+            text: std::fs::read_to_string(&file).unwrap(),
+            file,
+            attributes: Vec::new(),
+            overlay: Vec::new(),
+            toc: None,
+            deck: DETECTED,
+        };
+        let outcome = outcome_of(converter, request).await;
+        assert!(outcome.deck);
+        let html = outcome.result.unwrap();
+        assert!(html.contains("Reveal.initialize"), "{html}");
+        assert!(html.contains(r#"src="files/flow.svg?v="#), "{html}");
+        assert!(
+            html.contains(r#"id="adoc-generated-images">["flow.svg"]"#),
+            "{html}"
+        );
+        assert!(!html.contains("adoc-lsp-generated"), "{html}");
+    }
+
+    #[tokio::test]
+    async fn test_a_document_that_is_no_deck_renders_as_a_page() {
+        if !revealjs_available() {
+            return;
+        }
+        let tmp = crate::test_support::fixture_copy("deck_slides");
+        let root = tmp.path().canonicalize().unwrap();
+        let outcome = outcome_of(
+            deck_converter(&root).await,
+            deck_request(&root, DeckInstruction::default()),
+        )
+        .await;
+        assert!(!outcome.deck);
+        assert_eq!(outcome.notice, None);
+        let html = outcome.result.unwrap();
+        // Embedded html5, as for any document.
+        assert!(!html.contains("<!DOCTYPE"), "{html}");
+        assert!(!html.contains("Reveal"), "{html}");
+        assert!(
+            html.contains(r#"<div class="sect1 data-line-4">"#),
+            "{html}"
+        );
+        // List item markers belong to the deck only.
+        assert!(!html.contains("<span class=\"data-line-"), "{html}");
+    }
+
+    #[tokio::test]
+    async fn test_without_the_revealjs_gem_a_deck_falls_back_to_the_page_with_a_notice() {
+        if !asciidoctor_available() {
+            return;
+        }
+        let tmp = crate::test_support::fixture_copy("deck_slides");
+        // Behaves like Asciidoctor on a machine without the gem.
+        let program = tmp.path().join("asciidoctor-without-gem");
+        std::fs::write(
+            &program,
+            "#!/bin/bash\nfor arg in \"$@\"; do\n  [ \"$arg\" = asciidoctor-revealjs ] && exit 1\ndone\nexec asciidoctor \"$@\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            &program,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let mut converter = AsciidoctorConverter::with_program(program.to_str().unwrap())
+            .unwrap()
+            .with_root(root.clone());
+        assert!(!converter.enable_gems(false).await.unwrap().decks);
+        let outcome = outcome_of(converter, deck_request(&root, DETECTED)).await;
+        assert!(!outcome.deck);
+        let notice = outcome.notice.unwrap();
+        assert!(notice.contains("asciidoctor-revealjs"), "{notice}");
+        let html = outcome.result.unwrap();
+        assert!(
+            html.contains(r#"<div class="sect1 data-line-4">"#),
+            "{html}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_enable_gems_enables_what_loads_and_only_wanted_diagrams() {
+        if !revealjs_available() || !crate::test_support::gem_available("asciidoctor-diagram") {
+            return;
+        }
+        let mut converter = AsciidoctorConverter::new().unwrap();
+        let loaded = converter.enable_gems(true).await.unwrap();
+        assert_eq!(
+            loaded,
+            GemsLoaded {
+                diagrams: true,
+                decks: true
+            }
+        );
+        assert!(converter.diagrams.is_some());
+        assert!(converter.renders_decks());
+        let mut converter = AsciidoctorConverter::new().unwrap();
+        let loaded = converter.enable_gems(false).await.unwrap();
+        assert!(!loaded.diagrams);
+        assert!(converter.diagrams.is_none());
+        assert!(converter.renders_decks());
     }
 }

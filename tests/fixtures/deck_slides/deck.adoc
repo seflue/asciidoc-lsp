@@ -1,0 +1,26 @@
+= Deck Title
+include::header.adoc[]
+
+== First
+
+Plain text.
+
+[%step]
+* one
+* two
+* three
+
+[.notes]
+--
+Speaker note.
+--
+
+== Second
+
+image::images/pic.png[Pic]
+
+=== Second Down
+
+Vertical text.
+
+include::slides/more.adoc[]

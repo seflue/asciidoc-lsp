@@ -89,6 +89,17 @@ test('a reader input after the page followed the cursor is caught up after the w
   assert.equal(g.onTimer(1250), 'send')
 })
 
+test('a trailing send whose timer fires a hair early waits instead of getting lost', () => {
+  // Browsers coarsen the clock: the timer for delay 150 may read 1249.9.
+  const g = gate()
+  g.cursorEvent(1000)
+  g.userInput(1010)
+  assert.equal(g.onScroll(1100), 'later')
+  assert.equal(g.onTimer(1249.9), 'later')
+  assert.equal(g.delay(1249.9) > 0, true)
+  assert.equal(g.onTimer(1250), 'send')
+})
+
 test('a focused-page scroll without input inside the echo window is dropped, not caught up', () => {
   // The page's own follow scroll while it has the focus must never go out.
   const g = gate()

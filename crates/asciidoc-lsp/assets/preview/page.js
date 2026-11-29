@@ -14,6 +14,9 @@
  *   toc           {mode}                   the preview's TOC choice: auto, off,
  *                                          left or right; sets the select only,
  *                                          the layout comes with the next html
+ * An `html` event with `deck: true` is a deck, which the server now serves
+ * at the page URL: the page reloads to show it (deck-page.js). One with a
+ * `notice` is a wanted deck shown as a page; the banner shows why.
  * In `html`, `file` is the converted document: the top-level document in
  * whole-document mode, else the active file. In `cursor`, `file` is the file
  * the editor is in, which can be one the shown document includes. The page
@@ -282,12 +285,16 @@
     if (!scrollEditorBox.checked) return
     var verdict = gate.onScroll(now(), document.hasFocus())
     if (verdict === 'send') sendScroll()
-    else if (verdict === 'later' && trailingTimer === null) {
-      trailingTimer = setTimeout(function () {
-        trailingTimer = null
-        if (gate.onTimer(now()) === 'send') sendScroll()
-      }, gate.delay(now()))
-    }
+    else if (verdict === 'later' && trailingTimer === null) scheduleTrailing()
+  }
+
+  function scheduleTrailing() {
+    trailingTimer = setTimeout(function () {
+      trailingTimer = null
+      var verdict = gate.onTimer(now())
+      if (verdict === 'send') sendScroll()
+      else if (verdict === 'later') scheduleTrailing()
+    }, gate.delay(now()))
   }
 
   /** Show the banner when the top of the page comes from another file. */
@@ -325,6 +332,10 @@
   }
 
   function onHtml(message) {
+    if (message.deck === true) {
+      location.reload()
+      return
+    }
     // Without a cursor to follow, keep the line at the top of the page where
     // it is, even if the content above it changes height.
     // The line of another document says nothing about the new one.
@@ -342,7 +353,8 @@
     readFileTable()
     applyBodyClasses()
     applyTitle()
-    showError(null)
+    // A deck that fell back to the page says why where errors show.
+    showError(typeof message.notice === 'string' ? message.notice : null)
     if (following) revealCursor()
     else if (keepLine !== null) pinToLine(keepLine)
     sendDebug(debug.htmlReport({
