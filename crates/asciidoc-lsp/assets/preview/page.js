@@ -4,8 +4,10 @@
  *
  * Events (`events` route, all data is one line of JSON):
  *   html          {file, lineCount, html}  new converted document
- *   cursor        {file, line}             cursor line, 1-based source line
- *                                          (the server added 1 to the LSP line)
+ *   cursor        {file, line, frac?}      cursor line, 1-based source line
+ *                                          (the server added 1 to the LSP line);
+ *                                          `frac` the cursor's height in the
+ *                                          editor's window, 0 top to 1 bottom
  *   convert-error {message}                the conversion failed
  *   debug         {enabled}                the debug log was switched; while
  *                                          it is on, `cursor` carries `seq` and
@@ -28,11 +30,20 @@
  * not contain is kept and applied once HTML that contains it has arrived.
  *
  * Preview → editor: a double-click on a block sends `POST click {file,
- * line}`, scrolling by the reader sends `POST scroll {file, line, cursor}`
- * with the source line on the reading line, a quarter down the page (see
- * page-sync.js `readPoint`), and a banner names the file there when it is
- * not the editor's. What counts as the reader's scroll, and
- * when the page keeps still, is page-sync.js's scroll gate. The TOC select
+ * line}`, scrolling by the reader sends `POST scroll {file, line, cursor,
+ * place}`. `line` and `cursor` are what they were before `place`
+ * existed, the source line on the reading line a quarter down the page
+ * (see page-sync.js `legacyReadingLine`), for editors that put it at the
+ * top of their window. `place` holds the source line on the reading
+ * point, which the reading ramp moves from the top of the page through the
+ * middle of the viewport to its bottom (see `readPoint`), with `frac`, the
+ * reading point's share of the visible height, for a continuous scroll, or
+ * `jump: true` for a jump (see `createMotionTracker`; a chapter edge is
+ * always one), whose line lies 2 px below the top of the visible area instead,
+ * where an anchor jump puts its target. A banner names the file on the
+ * reading point when it is not the editor's.
+ * What counts as the reader's scroll, and when the page keeps still, is
+ * page-sync.js's scroll gate. The TOC select
  * sends `POST toc {mode}` and shows what the last `toc` event says, so page
  * and editor never disagree.
  *
@@ -70,7 +81,15 @@
   var END_OF_FILE = 2147483647
   var fileTable = [] // included files of the shown document, index = K
   var includeTable = [] // its include directives: {parent, line, file}
-  var cursor = null // last cursor event: {file, line[, seq]}
+  var cursor = null // last cursor event: {file, line[, frac][, seq]}
+  // Whether the reader jumped since the last report: it counts from where
+  // the page stands on load, after a report, after the page's own scrolls
+  // and after a cursor event.
+  var tracker = sync.createMotionTracker(window.scrollY)
+  // The line of the last scroll report: a cursor on it answers that report.
+  // A reader's scroll that sends no `place` forgets it.
+  var reportedLine = sync.createReportedLine()
+  var opened = false // the page has followed a cursor since it loaded or switched documents
   var baseBodyClass = document.body.className // what the page itself puts on its body
   var tocMode = tocSelect.value // the mode of the last `toc` event
 
@@ -102,10 +121,21 @@
     return toolbar.offsetHeight
   }
 
-  /** Scroll the page by itself; the scroll gate does not report it. */
+  /** Height of the page below the toolbar. */
+  function visibleHeight() {
+    return window.innerHeight - barHeight()
+  }
+
+  /**
+   * Scroll the page by itself; the scroll gate does not report it, it is
+   * no jump of the reader's, and the line the page reported last is no
+   * longer where the editor put it.
+   */
   function scrollPage(top) {
     gate.ownScroll(now())
     window.scroll(0, Math.max(0, top))
+    tracker.settle(window.scrollY)
+    reportedLine.forget()
   }
 
   /** Tell the server about a page action; the page needs no answer. */
@@ -203,10 +233,21 @@
       viewport: window.innerHeight,
       target: info.target,
       action: info.action,
+      opening: info.opening,
+      frac: cursor.frac,
     }))
   }
 
-  /** Bring the cursor line into view, unless it is already comfortably there. */
+  /**
+   * Bring the cursor line into view, unless it is already comfortably there
+   * (page-sync.js `followAction`), or it is the line the page reported
+   * last: small steps glide along the comfort band,
+   * a jump places the line at the editor's height or snaps its section
+   * heading to the top. The first follow after the page loaded, or after it
+   * switched to another document, places the line like a jump even when it
+   * is in view; a new conversion of the same document follows the cursor
+   * like a step.
+   */
   function revealCursor() {
     if (!cursorApplies()) return debugReveal({ skipped: 'not-shown' })
     // While the page leads, the editor is where the page put it, not at the
@@ -218,28 +259,52 @@
     var list = anchors(src, entries)
     var top = maps.scrollTopForLine(list, before, cursor.line)
     if (top === undefined) return debugReveal({ src: src, skipped: 'no-anchors' })
-    var action = sync.followAction({
+    var end = maps.scrollTopForLine(list, before, cursor.line + 1)
+    // The toolbar covers the top of the page: target and heading count from
+    // below it.
+    var bar = barHeight()
+    var heading = sync.headingAbove(entries, top - before)
+    var opening = !opened
+    var placement = sync.followAction({
       line: cursor.line,
       // The end of the page is the end of the shown file only.
       lastLine: src === null && lineCount > 0 ? lineCount : Infinity,
       include: sync.isIncludeLine(includeTable, src, cursor.line),
-      // The toolbar covers the top of the page: the target counts from below it.
-      targetY: top - window.scrollY - barHeight(),
-      viewportHeight: window.innerHeight,
+      // The editor answers the page's last report: the page keeps still.
+      reported: reportedLine.holds(cursor.file, cursor.line),
+      targetY: top - before - bar,
+      targetEndY: end - before - bar,
+      visibleHeight: visibleHeight(),
+      // The band reaches out to where the page reads now.
+      pageFrac: readingPoint().frac,
+      frac: typeof cursor.frac === 'number' ? cursor.frac : null,
+      headingY: heading === null ? null : heading - bar,
+      opening: opening,
     })
-    if (action === 'end') scrollPage(document.documentElement.scrollHeight - window.innerHeight)
-    else if (action === 'align') scrollPage(top - barHeight())
+    opened = true
+    if (placement.action === 'end') scrollPage(document.documentElement.scrollHeight - window.innerHeight)
+    else if (placement.action !== 'none') scrollPage(before + placement.by)
     debugReveal({
-      src: src, anchors: list, entries: entries, scrollBefore: before, target: top, action: action,
+      src: src, anchors: list, entries: entries, scrollBefore: before, target: top,
+      // Keeping still for the reported line reads apart from the band's none.
+      action: placement.reported ? 'reported' : placement.action,
+      opening: opening,
     })
   }
 
+  /** The page's reading point at its current scroll position (see `readPoint`). */
+  function readingPoint() {
+    return sync.readPoint(
+      window.scrollY, window.innerHeight, document.documentElement.scrollHeight, barHeight()
+    )
+  }
+
   /**
-   * The page's reading point (see `readPoint`), the anchor there and the
-   * page's anchors, read once: the scroll report and the banner agree on it.
+   * The page's reading point, the anchor there and the page's anchors, read
+   * once: the scroll report's `place` and the banner agree on it.
    */
   function reading() {
-    var point = sync.readPoint(window.scrollY, window.innerHeight, document.documentElement.scrollHeight)
+    var point = readingPoint()
     var entries = rawEntries()
     return { point: point, entries: entries, anchor: sync.topAnchor(entries, point.y) }
   }
@@ -247,43 +312,84 @@
   function report(body) {
     post('scroll', body)
     gate.reported()
+    if (body.place) reportedLine.reported(body.file, body.place.line)
+    tracker.settle(window.scrollY)
     sendDebug(debug.scrollReport({
-      seq: lastSeq(), file: body.file, line: body.line, cursor: body.cursor, scrollY: window.scrollY,
+      seq: lastSeq(), file: body.file, line: body.line, cursor: body.cursor,
+      place: body.place, scrollY: window.scrollY,
     }))
   }
 
   /**
-   * Report the source line on the page's reading point in the editor's
-   * file: if the block there is that file's, or comes from a file it
-   * includes, directly or through others; then the line is that of its
-   * `include::` directive, and the editor's cursor goes there. Outside the
-   * editor's chapter: the chapter's first or last line, with the cursor.
+   * The source line at client-Y `y` in the editor's file `src`, among the
+   * page's blocks `entries`: if the block there is that file's, or comes
+   * from a file it includes, directly or through others; then the line is
+   * that of its `include::` directive, and the editor's cursor goes there
+   * (`cursor`). Outside the editor's chapter: the chapter's first or last
+   * line, with the cursor, as an `edge`. `null` when there is none.
+   */
+  function lineAt(entries, src, y) {
+    var anchor = sync.topAnchor(entries, y)
+    var topSrc = anchor.src === undefined ? null : anchor.src
+    if (!sync.includedFiles(includeTable, src)[topSrc]) {
+      var side = src === null ? null : sync.chapterEdge(entries, includeTable, src, y)
+      if (side === 'above') return { line: 1, cursor: true, edge: true }
+      if (side === 'below') return { line: END_OF_FILE, cursor: true, edge: true }
+      return null
+    }
+    // Included content stands for its include directive; elsewhere the line
+    // whose region holds the point (rounded down).
+    var through = topSrc === src ? null : sync.includeLineFor(includeTable, src, topSrc)
+    var line = through !== null ? through : maps.sourceLineAtViewportTop(anchors(src), y)
+    if (line === null) return null
+    return { line: Math.max(1, Math.floor(line)), cursor: topSrc !== src, edge: false }
+  }
+
+  /**
+   * Report the page's position to the editor's file (see `lineAt`). `line`
+   * and `cursor` come from the reading line, as before `place` existed;
+   * the cursor goes along at the top and the end of the page as well.
+   * `place` comes from the reading point: a chapter edge as a jump,
+   * elsewhere with the reading point's `frac` or, after a far move, as a
+   * jump read 2 px below the top of the visible area (`placeY`). Without a `line`
+   * nothing goes out.
    */
   function sendScroll() {
+    // The reader scrolled away from the reported line; `report` keeps the
+    // new one when a `place` goes out.
+    reportedLine.forget()
     var file = activeFile()
     if (file === null) return
     var src = maps.srcForFile(fileTable, shownFile, file)
     if (src === undefined) return
     var at = reading()
-    var topSrc = at.anchor.src === undefined ? null : at.anchor.src
-    if (!sync.includedFiles(includeTable, src)[topSrc]) {
-      var side = src === null ? null : sync.chapterEdge(at.entries, includeTable, src, at.point.y)
-      if (side === 'above') report({ file: file, line: 1, cursor: true })
-      else if (side === 'below') report({ file: file, line: END_OF_FILE, cursor: true })
-      return
+    var height = document.documentElement.scrollHeight
+    var legacyPoint = sync.legacyReadingLine(window.scrollY, window.innerHeight, height)
+    var legacyLine = lineAt(at.entries, src, legacyPoint.y)
+    if (legacyLine === null) return
+    var body = { file: file, line: legacyLine.line, cursor: legacyLine.cursor || legacyPoint.cursor }
+    var placeLine = lineAt(at.entries, src, at.point.y)
+    if (placeLine !== null && placeLine.edge) body.place = { line: placeLine.line, jump: true }
+    else if (placeLine !== null) {
+      // A jump reads its line 2 px below the top of the visible area instead.
+      var y = tracker.placeY(at.point, barHeight())
+      if (y !== at.point.y) placeLine = lineAt(at.entries, src, y)
+      if (placeLine !== null) {
+        body.place = Object.assign({ line: placeLine.line }, tracker.motion(at.point.frac))
+      }
     }
-    // Included content stands for its include directive; elsewhere the line
-    // whose region holds the reading point (rounded down).
-    var through = topSrc === src ? null : sync.includeLineFor(includeTable, src, topSrc)
-    var line = through !== null ? through : maps.sourceLineAtViewportTop(anchors(src), at.point.y)
-    if (line === null) return
-    report({ file: file, line: Math.max(1, Math.floor(line)), cursor: at.point.cursor || topSrc !== src })
+    report(body)
   }
 
   function onPageScroll() {
     scheduleBanner()
-    if (!scrollEditorBox.checked) return
+    if (!scrollEditorBox.checked) {
+      // Nothing goes out: the reader scrolled away from the reported line.
+      reportedLine.forget()
+      return tracker.scrolled(window.scrollY, window.innerHeight, false)
+    }
     var verdict = gate.onScroll(now(), document.hasFocus())
+    tracker.scrolled(window.scrollY, window.innerHeight, verdict !== 'drop')
     if (verdict === 'send') sendScroll()
     else if (verdict === 'later' && trailingTimer === null) scheduleTrailing()
   }
@@ -348,6 +454,12 @@
     // browser clamps it): that scroll is not the reader's.
     gate.ownScroll(now())
     patch(message.html)
+    tracker.settle(window.scrollY)
+    // Another document opens like the page: its first follow is a jump.
+    if (message.file !== shownFile) {
+      opened = false
+      reportedLine.forget()
+    }
     shownFile = message.file
     lineCount = message.lineCount
     readFileTable()
@@ -367,6 +479,10 @@
   function onCursor(message) {
     var time = now()
     gate.cursorEvent(time)
+    // The editor moved on: a jump the reader made before is no longer news,
+    // even when the follow below keeps the page still.
+    tracker.settle(window.scrollY)
+    reportedLine.cursorOn(message.file, message.line)
     cursor = message
     clearTimeout(followTimer)
     if (followOn()) {

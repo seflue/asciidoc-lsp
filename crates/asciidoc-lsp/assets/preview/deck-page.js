@@ -13,7 +13,8 @@
  * Editor -> deck: a `cursor` event moves the deck to the slide and fragment
  * of the cursor's line (`Reveal.slide`). Deck -> editor: on `slidechanged`,
  * `fragmentshown` and `fragmenthidden` the page sends `POST scroll {file,
- * line, cursor: true}` with the source line of the slide or fragment shown,
+ * line, cursor: true, place: {line, jump: true}}` with the source line of
+ * the slide or fragment shown in both,
  * and a double-click on a block sends `POST click {file, line}`. The scroll
  * gate of page-sync.js keeps a cursor-driven move from going back out as a
  * report: the deck moving by itself counts as the page's own scroll.
@@ -398,7 +399,9 @@
     if (at === null || !sync.includedFiles(includeTable, src)[at.src]) return
     var line = at.src === src ? at.line : sync.includeLineFor(includeTable, src, at.src)
     if (line === null) return
-    post('scroll', { file: file, line: line, cursor: true })
+    // A slide or fragment change is a jump for the editor, never a
+    // continuous follow.
+    post('scroll', { file: file, line: line, cursor: true, place: { line: line, jump: true } })
     gate.reported()
   }
 

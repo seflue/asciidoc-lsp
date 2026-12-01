@@ -641,7 +641,7 @@ impl AsciiDocLsp {
                 }
             }
         }
-        preview.set_cursor(&file, params.line);
+        preview.set_cursor(&file, params.line, params.frac);
     }
 
     /// Quick-fixes for the diagnostics of `uri` that touch `range`, taken from
@@ -2050,6 +2050,10 @@ struct CursorMovedParams {
     /// 0-based, like an LSP position. The preview server turns it into the
     /// 1-based line of Asciidoctor's `data-line-N`.
     line: u32,
+    /// The cursor's screen row in the editor's window as a fraction (0 top,
+    /// 1 bottom); optional. Passed into the page's `cursor` event.
+    #[serde(default)]
+    frac: Option<f64>,
 }
 
 /// Notification to the editor: the reader scrolled the preview, show this
@@ -2062,13 +2066,17 @@ impl tower_lsp_server::ls_types::notification::Notification for RevealLine {
 }
 
 /// Params of [`RevealLine`].
-#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 struct RevealLineParams {
     uri: Uri,
     /// 0-based, like an LSP position; past the end means the last line.
     line: u32,
     /// Move the cursor to `line` as well, not only the view.
     cursor: bool,
+    /// Where an editor that knows it puts its cursor and view instead of
+    /// `line` and `cursor`; absent when the page sent none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    place: Option<preview::Place>,
 }
 
 /// What the editor gets for a page action.
@@ -2106,13 +2114,22 @@ fn editor_request(
         }
         // The LSP handles these itself, see `forward_page_actions`.
         preview::PageAction::Toc(_) => None,
-        preview::PageAction::Scroll { file, line, cursor } => {
+        preview::PageAction::Scroll {
+            file,
+            line,
+            cursor,
+            place,
+        } => {
             let active = active?;
             (document_path(active)? == file).then(|| {
                 EditorRequest::RevealLine(RevealLineParams {
                     uri: active.clone(),
                     line: line.saturating_sub(1),
                     cursor,
+                    place: place.map(|place| preview::Place {
+                        line: place.line.saturating_sub(1),
+                        ..place
+                    }),
                 })
             })
         }
@@ -6366,15 +6383,75 @@ mod tests {
             file: file.clone(),
             line: 10,
             cursor: true,
+            place: None,
         };
         assert_eq!(
             editor_request(action, Some(&active), &HashMap::new(), true),
             Some(EditorRequest::RevealLine(RevealLineParams {
                 uri: active,
                 line: 9,
-                cursor: true
+                cursor: true,
+                place: None,
             }))
         );
+    }
+
+    #[test]
+    fn test_page_scroll_passes_its_place_to_reveal_line() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().canonicalize().unwrap().join("a.adoc");
+        fs::write(&file, "").unwrap();
+        let active = file_uri(&file);
+        let scroll = |place| preview::PageAction::Scroll {
+            file: file.clone(),
+            line: 4,
+            cursor: true,
+            place,
+        };
+        let sent = |action| {
+            let Some(EditorRequest::RevealLine(params)) =
+                editor_request(action, Some(&active), &HashMap::new(), true)
+            else {
+                panic!("a scroll of the active document reveals its line");
+            };
+            serde_json::to_value(params).unwrap()
+        };
+        let uri = active.as_str();
+        assert_eq!(
+            sent(scroll(None)),
+            serde_json::json!({"uri": uri, "line": 3, "cursor": true}),
+            "without a place the message is as before"
+        );
+        let follow = preview::Place {
+            line: 9,
+            frac: Some(0.5),
+            jump: false,
+        };
+        assert_eq!(
+            sent(scroll(Some(follow))),
+            serde_json::json!({"uri": uri, "line": 3, "cursor": true, "place": {"line": 8, "frac": 0.5}})
+        );
+        let jump = preview::Place {
+            line: 4,
+            frac: None,
+            jump: true,
+        };
+        assert_eq!(
+            sent(scroll(Some(jump))),
+            serde_json::json!({"uri": uri, "line": 3, "cursor": true, "place": {"line": 3, "jump": true}})
+        );
+    }
+
+    #[test]
+    fn test_cursor_moved_takes_an_optional_frac() {
+        let uri = "file:///a.adoc";
+        let params: CursorMovedParams =
+            serde_json::from_value(serde_json::json!({"uri": uri, "line": 2})).unwrap();
+        assert_eq!(params.frac, None);
+        let params: CursorMovedParams =
+            serde_json::from_value(serde_json::json!({"uri": uri, "line": 2, "frac": 0.75}))
+                .unwrap();
+        assert_eq!(params.frac, Some(0.75));
     }
 
     #[test]
@@ -6388,6 +6465,7 @@ mod tests {
             file: b.clone(),
             line: 3,
             cursor: false,
+            place: None,
         };
         let active = file_uri(&a);
         assert_eq!(
@@ -6443,6 +6521,7 @@ mod tests {
             .cursor_moved(CursorMovedParams {
                 uri: uri_a.clone(),
                 line: 2,
+                frac: None,
             })
             .await;
         assert_eq!(
@@ -6551,6 +6630,7 @@ mod tests {
             .cursor_moved(CursorMovedParams {
                 uri: uri_a.clone(),
                 line: 0,
+                frac: None,
             })
             .await;
         assert!(server.preview.active.lock().is_none());
@@ -6565,6 +6645,7 @@ mod tests {
             .cursor_moved(CursorMovedParams {
                 uri: uri_a.clone(),
                 line: 2,
+                frac: None,
             })
             .await;
         // LSP line 2 is source line 3.
@@ -6584,6 +6665,7 @@ mod tests {
             .cursor_moved(CursorMovedParams {
                 uri: uri_b.clone(),
                 line: 0,
+                frac: None,
             })
             .await;
         stream.until("<p>gamma</p>").await;
@@ -6731,6 +6813,7 @@ mod tests {
             .cursor_moved(CursorMovedParams {
                 uri: chapter_uri.clone(),
                 line: 2,
+                frac: None,
             })
             .await;
         let seen = stream.until(r#""line":3}"#).await;

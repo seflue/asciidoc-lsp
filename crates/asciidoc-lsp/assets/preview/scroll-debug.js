@@ -10,9 +10,14 @@
  *   reveal  a cursor event: the file's two anchors the line lies between
  *           (`prev`, `next`: source line, absolute page Y and the class of
  *           the block, or `synthetic` for an include edge, the page top or
- *           the end sentinel), the target, the action and the scroll
- *           position before and after; or `skipped` and why
- *   scroll  the page reported a scroll to the editor
+ *           the end sentinel), the target, the action (the placement the
+ *           page chose: none, edge, jump, snap, end or include, see
+ *           page-sync.js `followAction`, or reported: none because the
+ *           cursor is on the line the page reported last), the editor's
+ *           `frac` and the scroll position before and after; or `skipped`
+ *           and why
+ *   scroll  the page reported a scroll to the editor, with its `place`:
+ *           the line with its `frac` or as a `jump`
  *   html    a new conversion arrived: whether the page followed the cursor
  *           or kept its line at the top, and the scroll position around it
  */
@@ -30,6 +35,22 @@
 
   function round(value) {
     return typeof value === 'number' && isFinite(value) ? Math.round(value) : null
+  }
+
+  /** A fraction as sent, or `null` without one. */
+  function fraction(value) {
+    return typeof value === 'number' && isFinite(value) ? value : null
+  }
+
+  /** A scroll report's `place` as `{line, frac, jump}`, or `null` without one. */
+  function placeOf(place) {
+    if (!place || typeof place !== 'object') return null
+    return { line: place.line, frac: fraction(place.frac), jump: place.jump === true }
+  }
+
+  /** A fraction for the overlay, two decimals. */
+  function fracText(frac) {
+    return 'frac ' + Math.round(frac * 100) / 100
   }
 
   /**
@@ -59,7 +80,8 @@
    * The report on one cursor event. `src` is the cursor's file as the page
    * resolved it (`undefined`: not on the page); `anchors` are that file's
    * anchors as the mapping saw them, `entries` the page's blocks read at the
-   * same moment, each with its class as `what`.
+   * same moment, each with its class as `what`. `opening`: the first follow
+   * after the page opened, placed like a jump.
    */
   function revealReport(input) {
     var anchors = input.anchors || []
@@ -83,6 +105,8 @@
       next: next,
       target: input.target === undefined ? null : round(input.target),
       action: input.action || null,
+      opening: input.opening === true,
+      frac: fraction(input.frac),
       scrollBefore: round(input.scrollBefore),
       scrollAfter: round(input.scrollAfter),
       viewport: round(input.viewport),
@@ -97,6 +121,7 @@
       file: input.file,
       line: input.line,
       cursor: input.cursor,
+      place: placeOf(input.place),
       scrollY: round(input.scrollY),
     }
   }
@@ -128,7 +153,10 @@
   function formatReport(report) {
     var head = 'seq ' + report.seq + '  ' + report.kind + '  '
     if (report.kind === 'scroll') {
-      return head + baseName(report.file) + ':' + report.line + (report.cursor ? '  +cursor' : '') +
+      var place = report.place
+      var motion = place === null ? '' :
+        '  place ' + place.line + (place.jump ? ' jump' : place.frac !== null ? ' ' + fracText(place.frac) : '')
+      return head + baseName(report.file) + ':' + report.line + (report.cursor ? '  +cursor' : '') + motion +
         '\nscrollY ' + report.scrollY
     }
     if (report.kind === 'html') {
@@ -142,7 +170,8 @@
       head,
       anchorText('prev', report.prev),
       anchorText('next', report.next),
-      'target Y=' + report.target + '  action=' + report.action +
+      'target Y=' + report.target + '  action=' + report.action + (report.opening ? '  opening' : '') +
+        (report.frac !== null ? '  ' + fracText(report.frac) : '') +
         '  scrollY ' + report.scrollBefore + ' → ' + report.scrollAfter + '  viewport ' + report.viewport,
     ].join('\n')
   }

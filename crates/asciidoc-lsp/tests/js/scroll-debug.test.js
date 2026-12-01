@@ -45,13 +45,13 @@ test('a reveal report names the two anchors the target lies between', () => {
   const report = debug.revealReport({
     seq: 3, file: '/doc.adoc', line: 15, src: null, skipped: null,
     anchors: anchors, entries: entries,
-    scrollBefore: 100, scrollAfter: 500, viewport: 800, target: 500, action: 'align',
+    scrollBefore: 100, scrollAfter: 500, viewport: 800, target: 500, action: 'jump',
   })
   assert.deepEqual(report, {
     seq: 3, kind: 'reveal', file: '/doc.adoc', line: 15, src: null, skipped: null,
     prev: { line: 10, y: 300, what: 'paragraph data-line-10' },
     next: { line: 20, y: 700, what: 'paragraph data-line-20' },
-    target: 500, action: 'align', scrollBefore: 100, scrollAfter: 500, viewport: 800,
+    target: 500, action: 'jump', opening: false, frac: null, scrollBefore: 100, scrollAfter: 500, viewport: 800,
   })
 })
 
@@ -71,9 +71,51 @@ test('an anchor matches the block of its own file only', () => {
   const report = debug.revealReport({
     seq: 1, file: '/doc.adoc', line: 10, src: null, skipped: null,
     anchors: [{ line: 10, top: 200 }], entries: ofChapter,
-    scrollBefore: 0, scrollAfter: 200, viewport: 800, target: 200, action: 'align',
+    scrollBefore: 0, scrollAfter: 200, viewport: 800, target: 200, action: 'jump',
   })
   assert.deepEqual(report.prev, { line: 10, y: 200, what: 'synthetic' })
+})
+
+test('a reveal report names the placement the page chose and the editor\'s fraction', () => {
+  for (const action of ['none', 'reported', 'edge', 'jump', 'snap', 'end', 'include']) {
+    const report = debug.revealReport({
+      seq: 2, file: '/doc.adoc', line: 15, src: null, skipped: null,
+      anchors: anchors, entries: entries, frac: 0.3,
+      scrollBefore: 100, scrollAfter: 500, viewport: 800, target: 500, action: action,
+    })
+    assert.equal(report.action, action)
+    assert.equal(report.frac, 0.3)
+    assert.equal(
+      debug.formatReport(report).split('\n')[3],
+      'target Y=500  action=' + action + '  frac 0.3  scrollY 100 → 500  viewport 800'
+    )
+  }
+})
+
+test('a reveal report says when it was the first follow after the page opened', () => {
+  const report = debug.revealReport({
+    seq: 1, file: '/doc.adoc', line: 15, src: null, skipped: null,
+    anchors: anchors, entries: entries, frac: 0.3, opening: true,
+    scrollBefore: 0, scrollAfter: 400, viewport: 800, target: 500, action: 'jump',
+  })
+  assert.equal(report.opening, true)
+  assert.equal(
+    debug.formatReport(report).split('\n')[3],
+    'target Y=500  action=jump  opening  frac 0.3  scrollY 0 → 400  viewport 800'
+  )
+})
+
+test('a scroll report says where the page placed the line: with a fraction or as a jump', () => {
+  const continuous = debug.scrollReport({
+    seq: 5, file: '/doc.adoc', line: 30, cursor: false, place: { line: 42, frac: 0.5 }, scrollY: 900,
+  })
+  assert.deepEqual(continuous.place, { line: 42, frac: 0.5, jump: false })
+  assert.equal(debug.formatReport(continuous), 'seq 5  scroll  doc.adoc:30  place 42 frac 0.5\nscrollY 900')
+  const jump = debug.scrollReport({
+    seq: 6, file: '/doc.adoc', line: 1, cursor: true, place: { line: 1, jump: true }, scrollY: 0,
+  })
+  assert.deepEqual(jump.place, { line: 1, frac: null, jump: true })
+  assert.equal(debug.formatReport(jump), 'seq 6  scroll  doc.adoc:1  +cursor  place 1 jump\nscrollY 0')
 })
 
 test('a skipped reveal says why and has no anchors', () => {
@@ -83,7 +125,7 @@ test('a skipped reveal says why and has no anchors', () => {
   })
   assert.deepEqual(report, {
     seq: 7, kind: 'reveal', file: '/other.adoc', line: 2, src: 'not-shown', skipped: 'not-shown',
-    prev: null, next: null, target: null, action: null,
+    prev: null, next: null, target: null, action: null, opening: false, frac: null,
     scrollBefore: 40, scrollAfter: 40, viewport: 800,
   })
 })
@@ -100,7 +142,7 @@ test('a long class attribute is cut to 120 characters', () => {
 
 test('scroll and html reports carry what the page sent and did', () => {
   assert.deepEqual(debug.scrollReport({ seq: 4, file: '/doc.adoc', line: 30, cursor: true, scrollY: 900 }), {
-    seq: 4, kind: 'scroll', file: '/doc.adoc', line: 30, cursor: true, scrollY: 900,
+    seq: 4, kind: 'scroll', file: '/doc.adoc', line: 30, cursor: true, place: null, scrollY: 900,
   })
   assert.deepEqual(debug.htmlReport({
     seq: 4, file: '/doc.adoc', following: false, keepLine: 12.5, scrollBefore: 300, scrollAfter: 320,
@@ -113,13 +155,13 @@ test('the overlay text spells out the sum', () => {
   const text = debug.formatReport(debug.revealReport({
     seq: 3, file: '/book/doc.adoc', line: 15, src: null, skipped: null,
     anchors: anchors, entries: entries,
-    scrollBefore: 100, scrollAfter: 500, viewport: 800, target: 500, action: 'align',
+    scrollBefore: 100, scrollAfter: 500, viewport: 800, target: 500, action: 'jump',
   }))
   assert.equal(text, [
     'seq 3  reveal  doc.adoc:15  src=null',
     'prev  line 10 @Y=300  paragraph data-line-10',
     'next  line 20 @Y=700  paragraph data-line-20',
-    'target Y=500  action=align  scrollY 100 → 500  viewport 800',
+    'target Y=500  action=jump  scrollY 100 → 500  viewport 800',
   ].join('\n'))
   assert.equal(
     debug.formatReport(debug.revealReport({

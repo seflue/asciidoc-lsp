@@ -215,14 +215,14 @@ test('the deck preview', async (t) => {
       const reveal = lsp.next('asciidoc/revealLine')
       await page.keyboard.press('ArrowRight')
       await shows(page, 4)
-      strict.deepEqual(await reveal, { uri: uri(steps), line: 7, cursor: true })
+      strict.deepEqual(await reveal, { uri: uri(steps), line: 7, cursor: true, place: { line: 7, jump: true } })
     })
 
     await t.test('moves the editor through the steps', async () => {
       const reveal = lsp.next('asciidoc/revealLine')
       await page.keyboard.press('ArrowLeft')
       await shows(page, 3, 2)
-      strict.deepEqual(await reveal, { uri: uri(steps), line: 5, cursor: true })
+      strict.deepEqual(await reveal, { uri: uri(steps), line: 5, cursor: true, place: { line: 5, jump: true } })
     })
 
     await t.test('reloads on a change and comes back to the same slide', async () => {
@@ -271,7 +271,7 @@ test('the deck views: slides, notes and overview', async (t) => {
       await page.locator('.reveal .slides > section').nth(4).click()
       await shows(page, 4)
       // Slide 4 comes from steps.adoc: the editor's deck.adoc reports its include line.
-      strict.deepEqual(await reveal, { uri: uri(deck), line: 11, cursor: true })
+      strict.deepEqual(await reveal, { uri: uri(deck), line: 11, cursor: true, place: { line: 11, jump: true } })
       strict.equal(await isOverview(), true)
     })
 
@@ -390,7 +390,9 @@ test('the number keys and the scroll view', async (t) => {
       for (let i = 0; i < 20; i++) await page.mouse.wheel(0, 400)
       await shows(page, 4)
       // The last slide comes from steps.adoc: deck.adoc reports its include line.
-      strict.equal((await reveal).cursor, true)
+      const sent = await reveal
+      strict.equal(sent.cursor, true)
+      strict.deepEqual(sent.place, { line: sent.line, jump: true })
     })
 
     await t.test('the scroll view survives a reload, at the same slide', async () => {

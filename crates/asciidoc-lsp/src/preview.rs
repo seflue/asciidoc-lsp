@@ -34,8 +34,9 @@
 //!   image and asset lists are cut off before the event goes out. `deck`
 //!   says whether it is a reveal.js deck; `notice` why a wanted deck fell
 //!   back to the page.
-//! - `cursor`: `{file, line}`; `file` is the file the editor is in, which can
-//!   be one that `file` includes, and `line` a 1-based source line of it, see
+//! - `cursor`: `{file, line, frac?}`; `file` is the file the editor is in,
+//!   which can be one that `file` includes, `line` a 1-based source line of
+//!   it and `frac` the cursor's height in the editor's window, see
 //!   [`Preview::set_cursor`].
 //! - `convert-error`: `{message}`, the conversion failed.
 //! - `debug`: `{enabled}`, the scroll-sync debug log was switched; while it
@@ -49,6 +50,9 @@
 //! - `click`: the reader double-clicked a block of `file`.
 //! - `scroll`: the reader scrolled, and `line` of `file` is on the page's
 //!   reading line; with `"cursor": true` the editor's cursor goes there too.
+//!   An optional `place`, `{line, frac}` (a continuous follow: the cursor
+//!   goes to that line, the line to that fraction of the editor's window) or
+//!   `{line, "jump": true}` (a jump), passes through to the editor.
 //!
 //! `POST toc` with `{mode}` is the reader's TOC choice (400 for an unknown
 //! mode); it needs host, token and `Origin` like the actions above and comes
@@ -190,20 +194,38 @@ impl Event {
 
 /// What the page asks the editor to do. Lines are 1-based source lines, as
 /// in `data-line-N`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum PageAction {
     /// The reader double-clicked a block: open `file` at `line`.
     Click { file: PathBuf, line: u32 },
     /// The reader scrolled the page: `line` of `file` is on its reading
     /// line; with `cursor` the editor's cursor goes there too (chapter
-    /// changes, start and end of the page).
+    /// changes, start and end of the page). `place`: where the editor puts
+    /// its cursor and view instead, for an editor that knows it; the server
+    /// passes it through.
     Scroll {
         file: PathBuf,
         line: u32,
         cursor: bool,
+        place: Option<Place>,
     },
     /// The reader chose a TOC mode in the page.
     Toc(TocMode),
+}
+
+/// The `place` of `POST scroll` and `asciidoc/revealLine`: the editor's
+/// cursor goes to `line` (1-based from the page, 0-based towards the
+/// editor, like the message's `line`), and the line to `frac` of the
+/// window (a continuous follow) or by the editor's jump rule (`jump`).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Place {
+    pub line: u32,
+    /// Absent for a jump.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frac: Option<f64>,
+    /// Absent means `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub jump: bool,
 }
 
 /// Which page action a `POST` route names.
@@ -228,6 +250,9 @@ struct ActionBody {
     /// Scroll only; absent means `false`.
     #[serde(default)]
     cursor: bool,
+    /// Scroll only, optional.
+    #[serde(default)]
+    place: Option<Place>,
 }
 
 /// The latest event of each kind, replayed to a stream that connects late.
@@ -486,6 +511,7 @@ impl Shared {
                         file: body.file,
                         line: body.line,
                         cursor: body.cursor,
+                        place: body.place,
                     }
                 }
             }
@@ -669,13 +695,20 @@ impl Preview {
     /// `data-line-N` classes count from 1, so the event carries
     /// `lsp_line + 1`; the page compares it with the anchors as it is.
     ///
+    /// `frac`, the cursor's height in the editor's window as a fraction
+    /// (0 top, 1 bottom), goes into the event as it is when the editor
+    /// sent one.
+    ///
     /// While debug is on, the event also carries `seq`, its number in the
     /// debug log, and the log records it.
-    pub fn set_cursor(&self, file: &Path, lsp_line: u32) {
+    pub fn set_cursor(&self, file: &Path, lsp_line: u32, frac: Option<f64>) {
         let mut data = serde_json::json!({
             "file": file.to_string_lossy(),
             "line": u64::from(lsp_line) + 1,
         });
+        if let Some(frac) = frac {
+            data["frac"] = frac.into();
+        }
         {
             let mut log = self.shared.debug.lock();
             if log.enabled {
@@ -2692,11 +2725,24 @@ mod tests {
         let preview = start().await;
         let (port, token) = address(&preview);
         let mut stream = Stream::open(port, &token).await;
-        preview.set_cursor(Path::new("/doc.adoc"), 0);
+        preview.set_cursor(Path::new("/doc.adoc"), 0, None);
         let all = stream.until(r#""line":1}"#).await;
         assert!(all.contains("event: cursor"), "{all}");
         assert!(
             all.contains(r#"data: {"file":"/doc.adoc","line":1}"#),
+            "{all}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cursor_frac_reaches_the_page() {
+        let preview = start().await;
+        let (port, token) = address(&preview);
+        let mut stream = Stream::open(port, &token).await;
+        preview.set_cursor(Path::new("/doc.adoc"), 0, Some(0.25));
+        let all = stream.until(r#""line":1}"#).await;
+        assert!(
+            all.contains(r#"data: {"file":"/doc.adoc","frac":0.25,"line":1}"#),
             "{all}"
         );
     }
@@ -2715,7 +2761,7 @@ mod tests {
             deck: DeckInstruction::default(),
         });
         first.until("</p>").await;
-        preview.set_cursor(Path::new("/doc.adoc"), 4);
+        preview.set_cursor(Path::new("/doc.adoc"), 4, None);
         first.until(r#""line":5}"#).await;
         let mut late = Stream::open(port, &token).await;
         let replay = late.until(r#""line":5}"#).await;
@@ -2803,7 +2849,8 @@ mod tests {
             Some(PageAction::Scroll {
                 file: PathBuf::from("/doc.adoc"),
                 line: 12,
-                cursor: false
+                cursor: false,
+                place: None
             })
         );
         let body = r#"{"file":"/doc.adoc","line":7,"cursor":true}"#;
@@ -2814,7 +2861,48 @@ mod tests {
             Some(PageAction::Scroll {
                 file: PathBuf::from("/doc.adoc"),
                 line: 7,
-                cursor: true
+                cursor: true,
+                place: None
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_scroll_passes_its_place_to_the_editor() {
+        let preview = start().await;
+        let mut actions = show_with_includes(&preview, &[]).await;
+        let (port, token) = address(&preview);
+        let origin = page_origin(port);
+        let body = r#"{"file":"/doc.adoc","line":12,"place":{"line":20,"frac":0.4}}"#;
+        let response = post(port, &token, "scroll", Some(&origin), body).await;
+        assert!(status_line(&response).contains("204"), "{response}");
+        assert_eq!(
+            actions.recv().await,
+            Some(PageAction::Scroll {
+                file: PathBuf::from("/doc.adoc"),
+                line: 12,
+                cursor: false,
+                place: Some(Place {
+                    line: 20,
+                    frac: Some(0.4),
+                    jump: false
+                })
+            })
+        );
+        let body = r#"{"file":"/doc.adoc","line":3,"cursor":true,"place":{"line":3,"jump":true}}"#;
+        let response = post(port, &token, "scroll", Some(&origin), body).await;
+        assert!(status_line(&response).contains("204"), "{response}");
+        assert_eq!(
+            actions.recv().await,
+            Some(PageAction::Scroll {
+                file: PathBuf::from("/doc.adoc"),
+                line: 3,
+                cursor: true,
+                place: Some(Place {
+                    line: 3,
+                    frac: None,
+                    jump: true
+                })
             })
         );
     }
@@ -2955,8 +3043,8 @@ mod tests {
         stream.until(r#"event: debug"#).await;
         let all = stream.until(r#"{"enabled":true}"#).await;
         assert!(all.contains("event: debug"), "{all}");
-        preview.set_cursor(Path::new("/doc.adoc"), 0);
-        preview.set_cursor(Path::new("/doc.adoc"), 3);
+        preview.set_cursor(Path::new("/doc.adoc"), 0, None);
+        preview.set_cursor(Path::new("/doc.adoc"), 3, None);
         let all = stream.until(r#""seq":2"#).await;
         assert!(
             all.contains(r#"data: {"file":"/doc.adoc","line":1,"seq":1}"#),
@@ -2973,7 +3061,7 @@ mod tests {
         let preview = start().await;
         let (port, token) = address(&preview);
         preview.set_debug(true);
-        preview.set_cursor(Path::new("/doc.adoc"), 0);
+        preview.set_cursor(Path::new("/doc.adoc"), 0, None);
         let mut late = Stream::open(port, &token).await;
         let replay = late.until(r#""seq":1}"#).await;
         let debug = replay.find("event: debug").expect("debug event replayed");
@@ -2986,7 +3074,7 @@ mod tests {
         let preview = start().await;
         let (port, token) = address(&preview);
         preview.set_debug(true);
-        preview.set_cursor(Path::new("/doc.adoc"), 4);
+        preview.set_cursor(Path::new("/doc.adoc"), 4, None);
         let report = r#"{"seq":1,"kind":"reveal","target":120}"#;
         let response = post(port, &token, "debug", Some(&page_origin(port)), report).await;
         assert!(status_line(&response).contains("204"), "{response}");
@@ -3008,7 +3096,7 @@ mod tests {
         let preview = start().await;
         let (port, token) = address(&preview);
         preview.set_debug(true);
-        preview.set_cursor(Path::new("/doc.adoc"), 0);
+        preview.set_cursor(Path::new("/doc.adoc"), 0, None);
         let report = r#"{"seq":0,"kind":"html"}"#;
         let response = post(port, &token, "debug", Some(&page_origin(port)), report).await;
         assert!(status_line(&response).contains("204"), "{response}");
@@ -3027,7 +3115,7 @@ mod tests {
         let (port, token) = address(&preview);
         preview.set_debug(true);
         for line in 0..60 {
-            preview.set_cursor(Path::new("/doc.adoc"), line);
+            preview.set_cursor(Path::new("/doc.adoc"), line, None);
         }
         let report = r#"{"seq":3,"kind":"scroll"}"#;
         let response = post(port, &token, "debug", Some(&page_origin(port)), report).await;
@@ -3044,12 +3132,12 @@ mod tests {
         let preview = start().await;
         let (port, token) = address(&preview);
         preview.set_debug(true);
-        preview.set_cursor(Path::new("/doc.adoc"), 0);
+        preview.set_cursor(Path::new("/doc.adoc"), 0, None);
         let report = r#"{"seq":2,"kind":"reveal"}"#;
         let response = post(port, &token, "debug", Some(&page_origin(port)), report).await;
         assert!(status_line(&response).contains("400"), "{response}");
         // The event that does get number 2 pairs as usual.
-        preview.set_cursor(Path::new("/doc.adoc"), 1);
+        preview.set_cursor(Path::new("/doc.adoc"), 1, None);
         let response = post(port, &token, "debug", Some(&page_origin(port)), report).await;
         assert!(status_line(&response).contains("204"), "{response}");
         assert_eq!(preview.debug_log()["pairs"][1]["page"][0]["seq"], 2);
@@ -3060,7 +3148,7 @@ mod tests {
         let preview = start().await;
         let (port, token) = address(&preview);
         preview.set_debug(true);
-        preview.set_cursor(Path::new("/doc.adoc"), 0);
+        preview.set_cursor(Path::new("/doc.adoc"), 0, None);
         for n in 0..17 {
             let report = format!(r#"{{"seq":1,"n":{n}}}"#);
             let response = post(port, &token, "debug", Some(&page_origin(port)), &report).await;
@@ -3076,7 +3164,7 @@ mod tests {
         let preview = start().await;
         let (port, token) = address(&preview);
         preview.set_debug(true);
-        preview.set_cursor(Path::new("/doc.adoc"), 0);
+        preview.set_cursor(Path::new("/doc.adoc"), 0, None);
         let report = |size: usize| {
             let frame = r#"{"seq":1,"pad":""}"#.len();
             format!(r#"{{"seq":1,"pad":"{}"}}"#, "x".repeat(size - frame))
@@ -3118,7 +3206,7 @@ mod tests {
         let preview = start().await;
         preview.set_debug(true);
         for line in 0..60 {
-            preview.set_cursor(Path::new("/doc.adoc"), line);
+            preview.set_cursor(Path::new("/doc.adoc"), line, None);
         }
         preview.set_debug(false);
         let log = preview.debug_log();
