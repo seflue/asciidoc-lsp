@@ -12,30 +12,19 @@ Before 1.0, a minor version may contain breaking changes.
 
 ### Added
 
-- Plugin for JetBrains IDEs.
-- Preview renders diagrams (`[d2]`, `[plantuml]`, `d2::file.d2[]` ...) when the
-  `asciidoctor-diagram` gem is installed, with the tools and wrappers the
-  document names. `initializationOptions.preview.diagrams: false` turns it off.
-- Diagram language features: block styles (`[d2`) and block macro names
-  (`d2::`) complete, the macro target completes and opens relative to the
-  top-level document, and a program attribute (`:d2: {docdir}/d2wrap`) opens
-  its file. A program that does not exist or is not executable is an error
-  (asciidoctor-diagram would silently use the one on the `PATH`); a diagram
-  type in use whose program is not on the `PATH` is a warning. Hover on a
-  block style names the program in use. Diagrams the preview fails to render
-  show as diagnostics on their block.
-- Path completion in the value of an attribute entry, once the value holds
-  a `/` (`:base: {docdir}/../`). `{docdir}` and relative paths start from
-  the top-level document's folder.
-- Hover on an attribute entry whose value climbs with `..` shows the path it
-  names, with `..` popped.
+- Plugin for JetBrains IDEs, with live preview.
+- Preview renders diagrams (asciidoctor-diagram).
+- Diagram blocks and macros complete, hover and report missing programs.
+- Preview of reveal.js decks, synced with the editor.
+- reveal.js attributes, slide roles and options complete and hover in decks.
+- Path completion in attribute entry values.
 
 ### Changed
 
-- Hover on an include shows the file Asciidoctor reads, with `..` popped and
-  `//` collapsed, instead of the target as substituted.
-- Attribute hover labels the substituted value `Value:` and a path `Path:`
-  (relative to the config file for a config entry), instead of `Resolves to`.
+- Preview scroll sync keeps context around the synced line instead of
+  pinning it to the top.
+- Hover shows include and attribute paths normalized, labelled `Value:`
+  and `Path:`.
 
 ## [0.10.0] - 2026-11-23
 
