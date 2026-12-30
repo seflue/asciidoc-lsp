@@ -207,7 +207,16 @@ pub(crate) fn attributes_to_document_symbols(
 
 /// Convert a filesystem path to an LSP URI.
 pub(crate) fn path_to_uri(path: &Path) -> Option<Uri> {
-    Uri::from_file_path(path)
+    Uri::from_file_path(strip_verbatim_prefix(path))
+}
+
+/// Drop the `\\?\` prefix that `canonicalize` adds on Windows.
+/// This is needed to find workspace symbols
+fn strip_verbatim_prefix(path: &Path) -> &Path {
+    path.to_str()
+        .and_then(|text| text.strip_prefix(r"\\?\"))
+        .filter(|rest| rest.as_bytes().get(1) == Some(&b':'))
+        .map_or(path, Path::new)
 }
 
 // ---------------------------------------------------------------------------
@@ -994,6 +1003,17 @@ mod tests {
     fn test_path_to_uri_simple_path() {
         let uri = path_to_uri(std::path::Path::new("/home/user/file.adoc")).unwrap();
         assert_eq!(uri.to_string(), "file:///home/user/file.adoc");
+    }
+
+    #[test]
+    fn test_strip_verbatim_prefix() {
+        for (path, expected) in [
+            (r"\\?\C:\notes\a.adoc", r"C:\notes\a.adoc"),
+            (r"C:\notes\a.adoc", r"C:\notes\a.adoc"),
+            ("/home/user/a.adoc", "/home/user/a.adoc"),
+        ] {
+            assert_eq!(strip_verbatim_prefix(Path::new(path)), Path::new(expected));
+        }
     }
 
     #[test]

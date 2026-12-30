@@ -10,6 +10,11 @@ Before 1.0, a minor version may contain breaking changes.
 
 ## [Unreleased]
 
+### Fixed
+
+- Workspace symoblos for Windows: file URIs contained the `\\?\` path prefix,
+  which made files not discoverable (tested with helix)
+
 ## [0.11.0] - 2026-12-02
 
 ### Added
