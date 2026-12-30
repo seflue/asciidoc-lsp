@@ -4327,7 +4327,7 @@ mod tests {
             edit.range,
             Range::new(Position::new(2, 9), Position::new(2, 18))
         );
-        assert_eq!(edit.new_text, "chapters/intro.adoc${1}[${2:label}]");
+        assert_eq!(edit.new_text, "chapters/intro.adoc${1}[${2:Intro}]");
         assert_eq!(intro.filter_text.as_deref(), Some("chapters/intro.adoc"));
     }
 

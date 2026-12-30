@@ -10,6 +10,10 @@ Before 1.0, a minor version may contain breaking changes.
 
 ## [Unreleased]
 
+### Added
+
+- `xref:` completion fills in the title of the target as link text.
+
 ## [0.11.0] - 2026-12-02
 
 ### Added

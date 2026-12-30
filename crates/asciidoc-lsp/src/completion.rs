@@ -1236,10 +1236,22 @@ pub(crate) fn resolve_xref_path_completions(
     resolve_path_completions(
         prefix,
         &listings,
-        PathCompletionFilter::Adoc,
+        PathCompletionFilter::Adoc { ws },
         file_snippet,
         span,
     )
+}
+
+/// The `label` of an xref snippet: `title`, escaped for Asciidoctor (`]` ends
+/// the text, `=` makes it attributes unless quoted) and for the snippet.
+fn label_text(title: Option<&str>) -> String {
+    let mut text = title.unwrap_or("label").replace(']', r"\]");
+    if text.contains('=') {
+        text = format!("\"{}\"", text.replace('"', "\\\""));
+    }
+    text.replace('\\', r"\\")
+        .replace('$', r"\$")
+        .replace('}', r"\}")
 }
 
 fn anchor_completion_item(
@@ -1258,7 +1270,8 @@ fn anchor_completion_item(
         asciidoc_core::types::AnchorKind::ImplicitSection => "section",
         asciidoc_core::types::AnchorKind::BlockId => "block",
     };
-    let detail = match ws.anchor_title(id, loc) {
+    let title = ws.anchor_title(id, loc);
+    let detail = match title {
         Some(title) => format!("{title} \u{2014} {filename} ({kind_label})"),
         None => format!("{filename} ({kind_label})"),
     };
@@ -1271,7 +1284,7 @@ fn anchor_completion_item(
     let range = span.range();
     let (new_text, format) = if closing == "[]" {
         (
-            format!("{id}[${{1:label}}]"),
+            format!("{id}[${{1:{}}}]", label_text(title)),
             Some(InsertTextFormat::SNIPPET),
         )
     } else {
@@ -1292,8 +1305,8 @@ fn anchor_completion_item(
 /// Which files a path completion offers.
 #[derive(Clone, Copy)]
 enum PathCompletionFilter<'a> {
-    /// Only `.adoc` files
-    Adoc,
+    /// Only `.adoc` files, labelled with their title in `ws`
+    Adoc { ws: Option<&'a Workspace> },
     /// Every text file except hidden ones and `current`, the document
     /// itself
     IncludeTarget { current: &'a Path },
@@ -1457,7 +1470,7 @@ fn list_path_items(
                 // Cheap checks first; the text sniff reads the file.
                 let matches_filter = name.starts_with(filter)
                     && match ext_filter {
-                        PathCompletionFilter::Adoc => Path::new(&name)
+                        PathCompletionFilter::Adoc { .. } => Path::new(&name)
                             .extension()
                             .is_some_and(|ext| ext.eq_ignore_ascii_case("adoc")),
                         PathCompletionFilter::IncludeTarget { current } => {
@@ -1482,10 +1495,16 @@ fn list_path_items(
                 } else {
                     file_snippet
                 };
+                let title = match ext_filter {
+                    PathCompletionFilter::Adoc { ws: Some(ws) } => ws.document_title(&path),
+                    _ => None,
+                };
+                let file_snippet = file_snippet.replace("label", &label_text(title));
                 let snippet = format!("{full_path}{file_snippet}");
                 Some(CompletionItem {
                     label: name.clone(),
                     kind: Some(CompletionItemKind::FILE),
+                    detail: title.map(str::to_string),
                     text_edit: Some(CompletionTextEdit::Edit(TextEdit {
                         range: span.range(),
                         new_text: snippet,
@@ -2615,7 +2634,7 @@ mod tests {
         );
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].label, "_sec2");
-        assert_eq!(new_text(&items[0]), "_sec2[${1:label}]");
+        assert_eq!(new_text(&items[0]), "_sec2[${1:sec2}]");
     }
 
     #[test]
@@ -2758,6 +2777,23 @@ mod tests {
             intro.detail.as_deref(),
             Some("Introduction \u{2014} intro.adoc (explicit)")
         );
+    }
+
+    #[test]
+    fn test_xref_completion_labels_the_target_with_its_title() {
+        let items = items_in(fixture("xref_completion_titles"), "index.adoc", "xref:");
+        let text = |label: &str| new_text(items.iter().find(|i| i.label == label).unwrap());
+        assert_eq!(text("intro"), "intro[${1:Introduction}]");
+        assert_eq!(text("para"), "para[${1:label}]");
+        assert_eq!(text("index.adoc"), "index.adoc${1}[${2:Product Manual}]");
+    }
+
+    #[rstest]
+    #[case::bracket("A [x] b", r"A [x\\] b")]
+    #[case::equals(r#"say "a=b""#, r#""say \\"a=b\\"""#)]
+    #[case::snippet_syntax("{name} costs $5", r"{name\} costs \$5")]
+    fn test_label_text_escapes_the_title(#[case] title: &str, #[case] expected: &str) {
+        assert_eq!(label_text(Some(title)), expected);
     }
 
     /// Explicit IDs are listed before the IDs Asciidoctor generated from a
@@ -3069,7 +3105,7 @@ mod tests {
         let reference = items.iter().find(|i| i.label == "reference.adoc").unwrap();
         assert_eq!(
             new_text(reference),
-            "chapters/reference.adoc${1}[${2:label}]"
+            "chapters/reference.adoc${1}[${2:Reference}]"
         );
     }
 

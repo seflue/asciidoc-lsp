@@ -351,6 +351,14 @@ impl Workspace {
         Some(section.title.as_str())
     }
 
+    /// The raw title in the header of the document at `path`.
+    #[must_use]
+    pub fn document_title(&self, path: &Path) -> Option<&str> {
+        let document = self.documents.get(&self.indexed_path(path))?;
+        let header = document.sections.iter().find(|s| s.is_header)?;
+        Some(header.title.as_str())
+    }
+
     /// Every definition of an ID in the workspace, once: the first definition
     /// of each ID in each top-level document and the explicit ones after it.
     /// Unlike [`AnchorScope::lookup`] it keeps an ID that several documents
